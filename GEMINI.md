@@ -8,7 +8,7 @@ This document provides a comprehensive overview of the **Tuidal** project, its a
 
 ### Core Tech Stack
 - **Rust (Backend/UI):** Built with `ratatui` for the TUI and `tokio` for asynchronous task management.
-- **Python (Tidal Bridge):** Uses `tidalapi` via a bridge script (`tidal.py`) to handle authentication and API calls.
+- **Python (Tidal Bridge):** Uses `tidalapi` via a bridge script (`tidal.py`) for search and library calls. Login, token refresh and playback are native Rust (`src/session.rs`).
 - **Axum (HTTP API):** A built-in local REST server (port `7837`) for external control (e.g., Raycast).
 - **MPV:** Used as the underlying audio engine for playback.
 - **Souvlaki:** Cross-platform media key support (MPRIS on Linux, Now Playing on macOS).
@@ -89,7 +89,8 @@ The API allows external tools to control the player.
 - `src/app.rs`: Core application logic and state.
 - `src/ui.rs`: Rendering logic for all TUI components.
 - `src/media_controls.rs`: OS media key and "Now Playing" integration.
-- `src/tidal.rs`: Rust wrapper for the Python subprocess.
+- `src/session.rs`: Tidal login, token refresh, backoff and authenticated requests.
+- `src/tidal.rs`: Tidal client: native playback, plus the wrapper for the Python subprocess.
 - `src/player.rs`: Subprocess management for `mpv`.
 - `src/api.rs`: Axum server implementation.
 - `src/i18n.rs`: Translation tables and localized formatting.
@@ -100,6 +101,8 @@ The API allows external tools to control the player.
 ---
 
 ## 📓 Developer Notes
-- **Device Flow:** Authentication is non-blocking. The UI polls the Python bridge every 5 seconds while an auth flow is active.
+- **Browser login (PKCE, `L`):** Needed for lossless. The user pastes back the address of the "page not found" page Tidal redirects to; it holds a one-time code.
+- **Device Flow (`D`):** Fallback, may only get AAC. Authentication is non-blocking. A background task waits for the approval and reports back with `AuthDone` or `AuthError`.
+- **Streams:** Tidal sends either a file URL (BTS) or a DASH manifest, which is passed to mpv inline as a `data://` URL. HiRes DASH streams are skipped for now.
 - **Audio Quality:** Mapped to numeric keys `1` (HiRes), `2` (Lossless), `3` (High).
 - **Session:** Saved to `~/.config/tidal-tui/tidalapi_session.json`.

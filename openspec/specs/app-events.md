@@ -32,9 +32,11 @@ All background tasks communicate with the main loop via `AppEvent` sent through 
 
 | Event | Payload | State Changes |
 |-------|---------|---------------|
-| `AuthStarted` | `{ url, code, device_code, auth_task }` | Sets `device_code`, `user_code`, `auth_url`, stores `auth_task` handle, opens browser, clears `loading` |
-| `AuthDone` | — | Sets `authenticated = true`, clears auth fields & `auth_task`, clears `loading` |
-| `AuthError(e)` | `String` | Clears `auth_task`, sets error `status_msg`, clears `loading` |
+| `BrowserLoginStarted(login)` | `BrowserLogin` | Opens browser, sets `login` to `LoginPrompt::Browser`, clears `loading` |
+| `LoginAddressInvalid` | — | Clears the pasted address and marks it invalid; the login stays open |
+| `AuthStarted` | `{ url, code, auth_task }` | Opens browser, sets `login` to `LoginPrompt::Code` with the task handle, clears `loading` |
+| `AuthDone` | — | Sets `authenticated = true`, clears `login` and `loading` |
+| `AuthError(e)` | `String` | Clears `login`, sets error `status_msg`, clears `loading` |
 | `SessionChecked(ok)` | `bool` | Clears `session_checking` and `loading`, sets `authenticated` and startup status message |
 
 ### Cover Art
@@ -59,12 +61,6 @@ All background tasks communicate with the main loop via `AppEvent` sent through 
 | Event | Payload | State Changes |
 |-------|---------|---------------|
 | `ApiCmd(cmd)` | `ApiCommand` | Dispatches to matching handler (see API spec) |
-
-### General
-
-| Event | Payload | State Changes |
-|-------|---------|---------------|
-| `StatusMsg(msg)` | `String` | Sets `status_msg` |
 
 ## Post-Event Hook
 

@@ -1,11 +1,14 @@
-//! tidal.rs — Llama a tidal.py como subproceso y parsea el JSON que devuelve.
+//! tidal.rs — Cliente de Tidal. La reproducción habla con la API directamente (session.rs);
+//! la búsqueda y la biblioteca todavía llaman a tidal.py y parsean el JSON que devuelve.
 
 use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::Value;
+use std::sync::Arc;
 use tokio::process::Command;
-use tokio::task::AbortHandle;
+
+use crate::session::{Session, TidalError};
 
 // ─── Calidades ────────────────────────────────────────────────────────────────
 
@@ -117,7 +120,6 @@ pub struct StreamInfo {
     pub sample_rate: u32,
     pub codec:       String,
     pub quality:     Option<String>,
-    pub cover_url:   Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,45 +151,80 @@ pub struct Mix {
     pub sub_title: Option<String>,
 }
 
-// ─── Respuestas internas ──────────────────────────────────────────────────────
+// ─── Reproducción ─────────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-struct AuthStartResp {
-    url:   Option<String>,
-    code:  Option<String>,
-    error: Option<String>,
+const COVER_BASE: &str = "https://resources.tidal.com/images/";
+
+fn cover_url(cover_id: &str) -> String {
+    format!("{COVER_BASE}{}/640x640.jpg", cover_id.replace('-', "/"))
 }
 
-#[derive(Deserialize)]
-struct AuthPollResp {
-    authenticated: Option<bool>,
-    #[serde(default)]
-    error: String,
+/// The player-sized version of a track list thumbnail. Only Tidal's own image URLs are
+/// accepted, since tracks queued through the HTTP API can carry any URL.
+pub fn large_cover(thumbnail: &str) -> Option<String> {
+    let path = thumbnail.strip_prefix(COVER_BASE)?;
+    let (id, _size) = path.rsplit_once('/')?;
+    Some(format!("{COVER_BASE}{id}/640x640.jpg"))
 }
 
-#[derive(Deserialize)]
-struct StreamResp {
-    url:         Option<String>,
-    codec:       Option<String>,
-    bit_depth:   Option<u32>,
-    sample_rate: Option<u32>,
-    quality:     Option<String>,
-    cover_url:   Option<String>,
-    error:       Option<String>,
+fn is_lossless(quality: &str) -> bool {
+    matches!(quality, "HI_RES_LOSSLESS" | "LOSSLESS")
 }
 
-#[derive(Deserialize)]
-struct CoverResp {
-    url:   Option<String>,
-    error: Option<String>,
+/// Reads a `playbackinfopostpaywall` answer. Tidal describes a stream either as a plain
+/// file URL (BTS) or as a list of segments (a DASH manifest, handed to mpv as it is).
+fn parse_playback(info: &Value, requested: &str) -> Result<StreamInfo> {
+    let served = info["audioQuality"].as_str().unwrap_or(requested);
+    let encoded = info["manifest"].as_str().unwrap_or_default();
+    let raw = BASE64.decode(encoded)?;
+    let mime = info["manifestMimeType"].as_str().unwrap_or_default();
+
+    let (url, codecs) = if mime.contains("vnd.tidal.bts") {
+        let manifest: Value = serde_json::from_slice(&raw)?;
+        if manifest["encryptionType"].as_str().is_some_and(|e| e != "NONE") {
+            return Err(anyhow!("the stream is encrypted"));
+        }
+        let url = manifest["urls"][0].as_str().ok_or_else(|| anyhow!("Sin URL de stream"))?;
+        (url.to_string(), manifest["codecs"].as_str().unwrap_or_default().to_lowercase())
+    } else if mime.contains("dash+xml") {
+        // TODO: HiRes playback. Until it is supported, step down to 16-bit FLAC.
+        if served == "HI_RES_LOSSLESS" {
+            return Err(anyhow!("HiRes streams are not supported yet"));
+        }
+        let xml = String::from_utf8_lossy(&raw);
+        let codecs = xml.split_once("codecs=\"").and_then(|(_, rest)| rest.split_once('"'));
+        (format!("data://application/dash+xml;base64,{encoded}"),
+         codecs.map(|(codecs, _)| codecs.to_lowercase()).unwrap_or_default())
+    } else {
+        return Err(anyhow!("unknown stream format: {mime}"));
+    };
+
+    let codec = if codecs.contains("mp4a") || codecs.contains("aac") {
+        "aac"
+    } else if codecs.contains("flac") || is_lossless(served) {
+        "flac"
+    } else {
+        "aac"
+    };
+    let number = |key: &str| info[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+    Ok(StreamInfo {
+        url,
+        bit_depth:   if codec == "aac" { None } else { number("bitDepth").or(Some(16)) },
+        sample_rate: number("sampleRate").unwrap_or(44100),
+        codec:       codec.to_string(),
+        quality:     Some(served.to_string()),
+    })
 }
 
 // ─── Cliente ──────────────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct TidalClient {
     pub quality:     Quality,
-    pub script_path: String,
-    pub python_path: String,
+    /// Shared by every clone, so there is one refresh lock and one backoff for the whole app.
+    pub session:     Arc<Session>,
+    script_path:     String,
+    python_path:     String,
 }
 
 impl TidalClient {
@@ -203,14 +240,19 @@ impl TidalClient {
 
         let python_path = std::env::var("TUIDAL_PYTHON_PATH").unwrap_or_else(|_| "python3".to_string());
 
-        Self { quality: Quality::Lossless, script_path, python_path }
+        let session = Arc::new(Session::new(python_path.clone()));
+
+        Self { quality: Quality::Lossless, session, script_path, python_path }
     }
 
-    pub fn with_path_and_quality(script_path: String, quality: Quality, python_path: String) -> Self {
-        Self { quality, script_path, python_path }
+    pub fn with_quality(&self, quality: Quality) -> Self {
+        Self { quality, ..self.clone() }
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
+        // tidal.py must never refresh the token itself: two processes doing it would
+        // invalidate each other's refresh token and log the user out.
+        self.session.ensure_fresh().await?;
         let output = Command::new(&self.python_path)
             .arg(&self.script_path)
             .args(args)
@@ -254,67 +296,6 @@ impl TidalClient {
         Ok(tracks)
     }
 
-    // ── Auth ──────────────────────────────────────────────────────────────────
-
-    pub async fn load_session(&self) -> Result<()> {
-        let stdout = self.run(&["auth", "poll"]).await?;
-        let resp: AuthPollResp = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        if resp.authenticated.unwrap_or(false) { Ok(()) }
-        else { Err(anyhow!("Sin sesión activa")) }
-    }
-
-    pub async fn start_device_auth(&self) -> Result<(String, String, String, AbortHandle)> {
-        let mut child = Command::new(&self.python_path)
-            .arg(&self.script_path)
-            .args(["auth", "start"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| anyhow!("Error lanzando python3: {e}"))?;
-
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("No stdout from tidal.py"))?;
-        let mut lines = BufReader::new(stdout).lines();
-        let first_line = lines
-            .next_line()
-            .await
-            .map_err(|e| anyhow!("Error leyendo output: {e}"))?
-            .ok_or_else(|| anyhow!("tidal.py no produjo output"))?;
-
-        // Reap the background OAuth child process when it finishes (or kill it on abort).
-        let supervisor = tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        let abort_handle = supervisor.abort_handle();
-
-        let resp: AuthStartResp = serde_json::from_str(&first_line)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {first_line}"))?;
-        if let Some(e) = resp.error {
-            abort_handle.abort();
-            return Err(anyhow!("{e}"));
-        }
-        let url  = resp.url.ok_or_else(|| anyhow!("Sin URL de auth"))?;
-        let code = resp.code.unwrap_or_default();
-        Ok(("pending".to_string(), code, url, abort_handle))
-    }
-
-    pub async fn cancel_device_auth(&self) -> Result<()> {
-        let _ = self.run(&["auth", "cancel"]).await?;
-        Ok(())
-    }
-
-    pub async fn poll_device_token(&self, _device_code: &str) -> Result<bool> {
-        let stdout = self.run(&["auth", "poll"]).await?;
-        let resp: AuthPollResp = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        if !resp.error.is_empty() {
-            crate::log::log_debug("auth poll", &resp.error);
-        }
-        Ok(resp.authenticated.unwrap_or(false))
-    }
-
     // ── API ───────────────────────────────────────────────────────────────────
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
@@ -325,32 +306,43 @@ impl TidalClient {
         Ok(tracks)
     }
 
+    /// Finds a playable URL, stepping down in quality when Tidal can't serve the chosen one.
     pub async fn get_stream_info(&self, track_id: u64) -> Result<StreamInfo> {
-        let id_str = track_id.to_string();
-        let stdout = self.run(&["stream", &id_str, self.quality.as_api_str()]).await?;
-        let resp: StreamResp = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        if let Some(e) = resp.error { return Err(anyhow!("{e}")); }
-        Ok(StreamInfo {
-            url:         resp.url.ok_or_else(|| anyhow!("Sin URL de stream"))?,
-            codec:       resp.codec.unwrap_or_else(|| "flac".into()),
-            bit_depth:   resp.bit_depth,
-            sample_rate: resp.sample_rate.unwrap_or(44100),
-            quality:     resp.quality,
-            cover_url:   resp.cover_url,
-        })
+        let chain: &[&str] = match self.quality {
+            Quality::HiResLossless => &["HI_RES_LOSSLESS", "LOSSLESS", "HIGH"],
+            Quality::Lossless      => &["LOSSLESS", "HIGH"],
+            Quality::High          => &["HIGH"],
+        };
+        let mut last_error = anyhow!("Sin URL de stream");
+        for quality in chain {
+            match self.stream_at(track_id, quality).await {
+                Ok(info) => return Ok(info),
+                Err(e) => match e.downcast_ref::<TidalError>() {
+                    // About this track or quality: a lower one may still work.
+                    None | Some(TidalError::Api { .. } | TidalError::Other(_)) => last_error = e,
+                    // About the session or the connection: asking again won't help.
+                    Some(_) => return Err(e),
+                },
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn stream_at(&self, track_id: u64, quality: &str) -> Result<StreamInfo> {
+        let info = self.session.get(&format!("tracks/{track_id}/playbackinfopostpaywall"), &[
+            ("playbackmode", "STREAM"),
+            ("audioquality", quality),
+            ("assetpresentation", "FULL"),
+        ]).await?;
+        parse_playback(&info, quality)
     }
 
     pub async fn get_cover(&self, track_id: u64) -> Result<CoverInfo> {
-        let id_str = track_id.to_string();
-        let stdout = self.run(&["cover", &id_str]).await?;
-        let resp: CoverResp = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        if let Some(e) = resp.error { return Err(anyhow!("{e}")); }
-        Ok(CoverInfo {
-            url: resp.url.unwrap_or_default(),
-        })
+        let track = self.session.get(&format!("tracks/{track_id}"), &[]).await?;
+        let id = track["album"]["cover"].as_str().ok_or_else(|| anyhow!("the album has no cover"))?;
+        Ok(CoverInfo { url: cover_url(id) })
     }
+
     pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>> {
         let stdout = self.run(&["playlists"]).await?;
         let playlists: Vec<Playlist> = serde_json::from_str(&stdout)
@@ -391,5 +383,94 @@ impl TidalClient {
         let tracks: Vec<Track> = serde_json::from_str(&stdout)
             .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
         Ok(tracks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::mock_session;
+    use serde_json::json;
+
+    fn playback(quality: &str, codecs: &str, extra: Value) -> Value {
+        let manifest = json!({"mimeType": "audio/x", "codecs": codecs, "encryptionType": "NONE",
+                              "urls": ["https://audio.example/a"]});
+        let mut info = json!({"audioQuality": quality, "manifestMimeType": "application/vnd.tidal.bts",
+                              "manifest": BASE64.encode(manifest.to_string())});
+        info.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        info
+    }
+
+    fn client(session: Arc<Session>, quality: Quality) -> TidalClient {
+        TidalClient { quality, session, ..TidalClient::new() }
+    }
+
+    #[tokio::test]
+    async fn playing_a_track_takes_one_request() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        session.check().await.unwrap();
+        mock.on("tracks/7/playbackinfopostpaywall", 200,
+                playback("LOSSLESS", "flac", json!({"bitDepth": 16, "sampleRate": 48000})));
+        let info = client(session, Quality::Lossless).get_stream_info(7).await.unwrap();
+        assert_eq!(info.url, "https://audio.example/a");
+        assert_eq!((info.codec.as_str(), info.bit_depth, info.sample_rate), ("flac", Some(16), 48000));
+        assert_eq!(mock.paths(), ["sessions", "tracks/7/playbackinfopostpaywall"]);
+    }
+
+    #[tokio::test]
+    async fn reports_the_quality_tidal_actually_served() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        mock.on("tracks/7/playbackinfopostpaywall", 200, playback("HIGH", "mp4a.40.2", json!({})));
+        let info = client(session, Quality::Lossless).get_stream_info(7).await.unwrap();
+        assert_eq!((info.quality.as_deref(), info.codec.as_str(), info.bit_depth), (Some("HIGH"), "aac", None));
+    }
+
+    #[tokio::test]
+    async fn steps_down_when_a_quality_is_unavailable() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        let path = "tracks/7/playbackinfopostpaywall";
+        mock.on(path, 401, json!({"subStatus": 4005, "userMessage": "Asset is not ready for playback"}));
+        mock.on(path, 200, playback("LOSSLESS", "flac", json!({})));
+        let info = client(session, Quality::HiResLossless).get_stream_info(7).await.unwrap();
+        assert_eq!(info.quality.as_deref(), Some("LOSSLESS"));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_does_not_try_lower_qualities() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        mock.on("tracks/7/playbackinfopostpaywall", 429, json!({}));
+        assert!(client(session, Quality::HiResLossless).get_stream_info(7).await.is_err());
+        assert_eq!(mock.paths(), ["sessions", "tracks/7/playbackinfopostpaywall"]);
+    }
+
+    fn dash(quality: &str) -> Value {
+        let mpd = r#"<MPD><Representation id="0" codecs="flac" audioSamplingRate="44100"/></MPD>"#;
+        json!({"audioQuality": quality, "manifestMimeType": "application/dash+xml", "bitDepth": 16,
+               "sampleRate": 44100, "manifest": BASE64.encode(mpd)})
+    }
+
+    #[test]
+    fn dash_manifests_are_handed_to_mpv_inline() {
+        let info = parse_playback(&dash("LOSSLESS"), "LOSSLESS").unwrap();
+        assert!(info.url.starts_with("data://application/dash+xml;base64,"));
+        assert_eq!((info.codec.as_str(), info.bit_depth), ("flac", Some(16)));
+    }
+
+    #[tokio::test]
+    async fn hires_steps_down_to_16_bit_flac_for_now() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        let path = "tracks/7/playbackinfopostpaywall";
+        mock.on(path, 200, dash("HI_RES_LOSSLESS"));
+        mock.on(path, 200, playback("LOSSLESS", "flac", json!({})));
+        let info = client(session, Quality::HiResLossless).get_stream_info(7).await.unwrap();
+        assert_eq!(info.quality.as_deref(), Some("LOSSLESS"));
+    }
+
+    #[test]
+    fn large_cover_only_accepts_tidal_images() {
+        assert_eq!(large_cover("https://resources.tidal.com/images/ab/cd/320x320.jpg").as_deref(),
+                   Some("https://resources.tidal.com/images/ab/cd/640x640.jpg"));
+        assert_eq!(large_cover("http://localhost/images/ab/320x320.jpg"), None);
+        assert_eq!(cover_url("ab-cd"), "https://resources.tidal.com/images/ab/cd/640x640.jpg");
     }
 }

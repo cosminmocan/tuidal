@@ -7,6 +7,12 @@ Communication is **one-shot per command**: Rust spawns `python3 tidal.py <comman
 
 > **Token Persistence**: If `tidalapi` refreshes an expired access token during any command, `tidal.py` automatically saves the updated session back to disk with `0600` permissions.
 
+> **Native commands**: The app no longer calls `auth start`, `auth poll`, `auth cancel`, `stream` or `cover`; `src/session.rs` and `src/tidal.rs` handle those. They remain in `tidal.py` for command-line use.
+
+> **Single refresher**: Rust refreshes the token when it has under 5 minutes left, before spawning `tidal.py`. This margin must stay above tidalapi's own 60 seconds, so that two processes never spend the same refresh token.
+
+> **OAuth client**: Rust reads the client ID and secret from the installed `tidalapi`, because a refresh token only works with the client that issued it.
+
 ## Session
 
 - Session file: `~/.config/tidal-tui/tidalapi_session.json`

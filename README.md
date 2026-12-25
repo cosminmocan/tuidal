@@ -10,13 +10,13 @@ A terminal music player for Tidal, built with Rust and ratatui. Streams lossless
 
 ## Features
 
-- 🎵 Stream FLAC lossless and HiRes audio
+- 🎵 Stream FLAC lossless audio (HiRes not supported yet)
 - 🖼️ Album art rendered inline (Kitty terminal)
 - 🔍 Search tracks
 - 📋 Queue management
 - 📚 Library — playlists, mixes, favorites
 - ⚡ Non-blocking UI with async background operations
-- 🔑 OAuth Device Flow authentication (no password required)
+- 🔑 Browser or code login (your password never reaches tuidal)
 
 ---
 
@@ -110,27 +110,19 @@ If not set, tuidal defaults to running `python3` from your system PATH. This mak
 
 ## Tidal Authentication
 
-tuidal uses the **OAuth Device Flow** — no password is stored or required.
+tuidal never sees your password: you log in on Tidal's own page. The session is saved to `~/.config/tidal-tui/tidalapi_session.json`.
 
-### Option A — from inside the TUI
+### Browser login (lossless)
 
-1. Run tuidal and press `L`
-2. A URL and code will appear on screen
-3. Open the URL in your browser, log in to Tidal, and enter the code
-4. The session is saved automatically to `~/.config/tidal-tui/tidalapi_session.json`
+1. Run tuidal and press `L`. Your browser opens Tidal's login page
+2. Log in. You end up on a "page not found" page, which is expected
+3. Copy that page's address, paste it into tuidal and press `Enter`
 
-### Option B — from the command line (recommended for first login)
+`L` also works while you are logged in, to switch an older session over.
 
-```bash
-python3 tidal.py auth start
-```
+### Code login (AAC only)
 
-Output:
-```
-{"url": "link.tidal.com/XXXXX", "code": "XXXXX"}
-```
-
-Open the URL in your browser, log in to Tidal, and enter the displayed code. The process will block until you authorize, then save the session automatically.
+Press `D` for a short code to enter at `link.tidal.com`, or run `python3 tidal.py auth start`. This is handy when you can't copy an address between browser and terminal, but Tidal may only serve AAC 320 kbps to these sessions.
 
 ### Check if you are logged in
 
@@ -148,7 +140,7 @@ If not logged in:
 {"authenticated": false, "pending": false}
 ```
 
-Sessions are reused automatically on subsequent runs. If the session expires, run `auth start` again or press `L` inside the TUI.
+Sessions are reused automatically on subsequent runs. If the session expires, press `L` inside the TUI.
 
 ---
 
@@ -183,7 +175,9 @@ cargo run
 | `1` | Quality: HiRes FLAC 24bit |
 | `2` | Quality: FLAC 16bit/44.1kHz |
 | `3` | Quality: AAC 320kbps |
-| `L` / `Esc` | Login to Tidal / Cancel pending login or close help |
+| `L` | Log in with the browser (lossless) |
+| `D` | Log in with a code (AAC only) |
+| `Esc` | Cancel the login or close help |
 | `q` | Quit |
 
 ---
@@ -196,7 +190,8 @@ tuidal/
 │   ├── main.rs       # Entry point, event loop
 │   ├── app.rs        # Application state and background tasks
 │   ├── ui.rs         # Terminal UI rendering (ratatui)
-│   ├── tidal.rs          # Rust client — calls tidal.py as subprocess
+│   ├── session.rs        # Tidal login, token refresh and API requests
+│   ├── tidal.rs          # Tidal client — playback, and tidal.py for the rest
 │   ├── player.rs         # mpv subprocess wrapper (Unix IPC socket)
 │   ├── api.rs            # Local Axum HTTP API server (port 7837)
 │   ├── i18n.rs           # Localization (ES, EN, DE, RO)
@@ -211,14 +206,17 @@ tuidal/
 
 ## How It Works
 
-tuidal uses a two-process architecture:
+tuidal is being moved from a Python bridge to Rust:
 
 ```
-Rust TUI  ──subprocess──►  tidal.py  ──►  Tidal API
-(ratatui)                  (tidalapi)
+Rust TUI  ──login, playback──────────────►  Tidal API
+(ratatui) ──search, library──►  tidal.py ──►  Tidal API
+                               (tidalapi)
 ```
 
-`tidal.py` handles all Tidal API calls and OAuth authentication via [tidalapi](https://github.com/EbbLabs/python-tidal). It communicates with the Rust process via one-shot CLI arguments and JSON on stdout. This approach avoids dealing with Tidal's unofficial API credentials directly in Rust, and benefits from tidalapi's maintained session handling.
+Login, token refresh and playback talk to Tidal directly from Rust (`src/session.rs`). Search and library calls still go through `tidal.py` and [tidalapi](https://github.com/EbbLabs/python-tidal), using one-shot CLI arguments and JSON on stdout.
+
+Both sides share the same session file. Rust refreshes the token before it starts `tidal.py`, so only one process ever uses the refresh token.
 
 ---
 
