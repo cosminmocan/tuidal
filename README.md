@@ -10,7 +10,7 @@ A terminal music player for Tidal, built with Rust and ratatui. Streams lossless
 
 ## Features
 
-- 🎵 Stream FLAC lossless audio (HiRes not supported yet)
+- 🎵 Stream FLAC lossless and HiRes audio (up to 24-bit/192 kHz)
 - 🖼️ Album art rendered inline (Kitty terminal)
 - 🔍 Search tracks
 - 📋 Queue management
@@ -112,7 +112,7 @@ If not set, tuidal defaults to running `python3` from your system PATH. This mak
 
 tuidal never sees your password: you log in on Tidal's own page. The session is saved to `~/.config/tidal-tui/tidalapi_session.json`.
 
-### Browser login (lossless)
+### Browser login (lossless and HiRes)
 
 1. Run tuidal and press `L`. Your browser opens Tidal's login page
 2. Log in. You end up on a "page not found" page, which is expected

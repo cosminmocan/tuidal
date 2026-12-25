@@ -187,10 +187,6 @@ fn parse_playback(info: &Value, requested: &str) -> Result<StreamInfo> {
         let url = manifest["urls"][0].as_str().ok_or_else(|| anyhow!("Sin URL de stream"))?;
         (url.to_string(), manifest["codecs"].as_str().unwrap_or_default().to_lowercase())
     } else if mime.contains("dash+xml") {
-        // TODO: HiRes playback. Until it is supported, step down to 16-bit FLAC.
-        if served == "HI_RES_LOSSLESS" {
-            return Err(anyhow!("HiRes streams are not supported yet"));
-        }
         let xml = String::from_utf8_lossy(&raw);
         let codecs = xml.split_once("codecs=\"").and_then(|(_, rest)| rest.split_once('"'));
         (format!("data://application/dash+xml;base64,{encoded}"),
@@ -457,13 +453,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hires_steps_down_to_16_bit_flac_for_now() {
+    async fn hires_streams_keep_their_bit_depth_and_sample_rate() {
         let (session, mock, _dir) = mock_session(Some(3600)).await;
-        let path = "tracks/7/playbackinfopostpaywall";
-        mock.on(path, 200, dash("HI_RES_LOSSLESS"));
-        mock.on(path, 200, playback("LOSSLESS", "flac", json!({})));
+        let mut hires = dash("HI_RES_LOSSLESS");
+        hires["bitDepth"] = 24.into();
+        hires["sampleRate"] = 192000.into();
+        mock.on("tracks/7/playbackinfopostpaywall", 200, hires);
         let info = client(session, Quality::HiResLossless).get_stream_info(7).await.unwrap();
-        assert_eq!(info.quality.as_deref(), Some("LOSSLESS"));
+        assert!(info.url.starts_with("data://application/dash+xml;base64,"));
+        assert_eq!((info.quality.as_deref(), info.codec.as_str()), (Some("HI_RES_LOSSLESS"), "flac"));
+        assert_eq!((info.bit_depth, info.sample_rate), (Some(24), 192000));
     }
 
     #[test]

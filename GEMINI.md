@@ -101,8 +101,8 @@ The API allows external tools to control the player.
 ---
 
 ## 📓 Developer Notes
-- **Browser login (PKCE, `L`):** Needed for lossless. The user pastes back the address of the "page not found" page Tidal redirects to; it holds a one-time code.
+- **Browser login (PKCE, `L`):** Needed for lossless and HiRes. The user pastes back the address of the "page not found" page Tidal redirects to; it holds a one-time code.
 - **Device Flow (`D`):** Fallback, may only get AAC. Authentication is non-blocking. A background task waits for the approval and reports back with `AuthDone` or `AuthError`.
-- **Streams:** Tidal sends either a file URL (BTS) or a DASH manifest, which is passed to mpv inline as a `data://` URL. HiRes DASH streams are skipped for now.
+- **Streams:** Tidal sends either a file URL (BTS) or a DASH manifest, which is passed to mpv inline as a `data://` URL.
 - **Audio Quality:** Mapped to numeric keys `1` (HiRes), `2` (Lossless), `3` (High).
 - **Session:** Saved to `~/.config/tidal-tui/tidalapi_session.json`.
