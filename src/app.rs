@@ -1,7 +1,7 @@
 use crate::media_controls::TuidalMediaControls;
 use crate::player::{EndReason, Player, PlayerBackend, PlayerState, TrackInfo};
 use crate::i18n::Lang;
-use crate::session::{BrowserLogin, TidalError};
+use crate::session::{write_private, BrowserLogin, TidalError};
 use crate::tidal::{large_cover, Quality, TidalClient, Track, Artist, Album, StreamInfo, CoverInfo, Playlist, Mix, FavAlbum};
 use serde::Deserialize as DeserializeAttr;
 use tokio::sync::mpsc::UnboundedSender;
@@ -10,43 +10,37 @@ use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::picker::Picker;
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-#[derive(Debug, Clone, DeserializeAttr, Serialize)]
+/// What tuidal remembers between starts. Fields missing from the file keep their default.
+#[derive(Debug, Clone, PartialEq, DeserializeAttr, Serialize)]
+#[serde(default)]
 pub struct AppConfig {
-    pub lang: Lang,
+    pub lang:    Lang,
+    pub quality: Quality,
+    pub volume:  u8,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { lang: Lang::Es }
+        Self { lang: Lang::Es, quality: Quality::Lossless, volume: 85 }
     }
 }
 
 impl AppConfig {
     fn path() -> Option<PathBuf> {
+        // Tests must not read or change the user's own settings.
+        if cfg!(test) { return None; }
         dirs::config_dir().map(|d| d.join("tidal-tui").join("config.json"))
     }
-    pub fn load() -> Self {
-        if let Some(p) = Self::path()
-            && let Ok(content) = fs::read_to_string(&p)
-            && let Ok(cfg) = serde_json::from_str(&content)
-        {
-            return cfg;
-        }
-        Self::default()
+    fn load(path: Option<&Path>) -> Self {
+        path.and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
     }
-    pub fn save(&self) -> Result<(), std::io::Error> {
-        if let Some(p) = Self::path() {
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if let Ok(content) = serde_json::to_string_pretty(self) {
-                fs::write(p, content)?;
-            }
-        }
-        Ok(())
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        write_private(path, &serde_json::to_string_pretty(self)?)
     }
 }
 
@@ -199,6 +193,8 @@ pub struct App {
     pub collection_view:     CollectionView,
 
     pub lang:    Lang,
+    saved_config: AppConfig,
+    config_path:  Option<PathBuf>,
     pub shuffle: bool,
     pub repeat:  RepeatMode,
     pub media_controls: Option<TuidalMediaControls>,
@@ -206,12 +202,13 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let config = AppConfig::load();
-        let tidal = TidalClient::new();
+        let config_path = AppConfig::path();
+        let config = AppConfig::load(config_path.as_deref());
+        let tidal = TidalClient::new().with_quality(config.quality);
         let shared_quality = Arc::new(RwLock::new(tidal.quality));
         Self {
             tidal,
-            player:           Player::new(),
+            player:           Player::new(config.volume),
             input_mode:       InputMode::Normal,
             active_tab:       Tab::Search,
             search_input:     String::new(),
@@ -245,6 +242,8 @@ impl App {
             fav_album_selected: 0,
             collection_view:    CollectionView::Tracks,
             lang:               config.lang,
+            saved_config:       config,
+            config_path,
             shuffle:            false,
             repeat:             RepeatMode::All,
             media_controls:     None,
@@ -260,8 +259,19 @@ impl App {
     pub fn cycle_lang(&mut self) {
         self.lang = self.lang.cycle();
         self.status_msg = self.lang.lang_changed();
-        let config = AppConfig { lang: self.lang };
-        let _ = config.save();
+    }
+
+    /// Saves the settings if any of them changed, whether by key or through the HTTP API.
+    pub fn save_config_if_changed(&mut self) {
+        let config = AppConfig { lang: self.lang, quality: self.tidal.quality, volume: self.player.volume };
+        if config == self.saved_config { return; }
+        if let Some(path) = &self.config_path
+            && let Err(e) = config.save(path)
+        {
+            crate::log::log_debug("config", &format!("could not save the settings: {e}"));
+        }
+        // Also after a failure: the next change tries again, rather than every tick.
+        self.saved_config = config;
     }
 
     fn tx(&self) -> UnboundedSender<AppEvent> {
@@ -1363,5 +1373,29 @@ mod tests {
             Some("https://current.example/cover.jpg")
         );
         assert!(app.cover_image.is_some());
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("tuidal-config-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut app = App::new();
+        app.config_path = Some(path.clone());
+        app.save_config_if_changed();
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+
+        app.set_quality(Quality::HiResLossless);
+        app.handle_event(AppEvent::ApiCmd(ApiCommand::VolumeSet(100)));
+        app.save_config_if_changed();
+        let loaded = AppConfig::load(Some(&path));
+        assert_eq!((loaded.quality, loaded.volume), (Quality::HiResLossless, 100));
+
+        // The file written by older versions only had the language.
+        fs::write(&path, r#"{"lang": "En"}"#).unwrap();
+        let old = AppConfig::load(Some(&path));
+        assert_eq!(old, AppConfig { lang: Lang::En, ..AppConfig::default() });
+        fs::write(&path, "{ broken").unwrap();
+        assert_eq!(AppConfig::load(Some(&path)), AppConfig::default());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

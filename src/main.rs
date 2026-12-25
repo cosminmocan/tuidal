@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
     ));
 
     let result = run_app(&mut terminal, &mut app, event_rx, api_status).await;
+    app.save_config_if_changed();
 
     drop(guard);
 
@@ -116,6 +117,7 @@ async fn run_app<B: ratatui::backend::Backend>(
                 mc_tick_count += 1;
                 if mc_tick_count >= 5 {
                     app.update_media_controls();
+                    app.save_config_if_changed();
                     mc_tick_count = 0;
                 }
 

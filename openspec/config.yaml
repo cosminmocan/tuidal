@@ -20,7 +20,7 @@ context: |
   ## Conventions
   - User-facing strings must be added to all 4 languages in src/i18n.rs (ES, EN, DE, RO)
   - New API commands require changes to ApiCommand enum + api.rs handler
-  - Config persisted at ~/.config/tidal-tui/config.json
+  - Config (language, quality, volume) persisted at ~/.config/tidal-tui/config.json
   - Session persisted at ~/.config/tidal-tui/tidalapi_session.json
   - Debug logs written to user cache dir (~/.cache/tidal-tui/tuidal.log or ~/Library/Caches/tidal-tui/tuidal.log)
   - TUIDAL_PYTHON_PATH points at the Python that has tidalapi (first login only)

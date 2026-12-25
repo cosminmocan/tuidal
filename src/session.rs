@@ -615,7 +615,7 @@ impl Session {
 }
 
 /// Writes to a private temp file and renames it, so nobody reads half a file.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

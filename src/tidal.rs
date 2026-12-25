@@ -10,8 +10,10 @@ use crate::session::{Session, TidalError};
 
 // ─── Calidades ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Quality {
+    #[serde(rename = "HI_RES_LOSSLESS")]
     HiResLossless,
     Lossless,
     High,

@@ -97,6 +97,8 @@ cargo run
 ./target/release/tuidal
 ```
 
+Your quality, volume and language are remembered in `~/.config/tidal-tui/config.json`.
+
 ### Keybindings
 
 | Key | Action |
