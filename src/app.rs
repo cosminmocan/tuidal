@@ -834,9 +834,13 @@ tokio::spawn(async move {
         let tx      = self.tx();
         let client = self.tidal.clone();
 tokio::spawn(async move {
-            let playlists = client.get_user_playlists().await.unwrap_or_default();
-            let mixes     = client.get_user_mixes().await.unwrap_or_default();
-            let _ = tx.send(AppEvent::LibraryLoaded { playlists, mixes });
+            let _ = tx.send(match tokio::join!(client.get_user_playlists(), client.get_user_mixes()) {
+                (Err(e), Err(_)) => AppEvent::StreamError(e.to_string()),
+                (playlists, mixes) => AppEvent::LibraryLoaded {
+                    playlists: playlists.unwrap_or_default(),
+                    mixes:     mixes.unwrap_or_default(),
+                },
+            });
         });
     }
 

@@ -26,14 +26,20 @@ A terminal music player for Tidal, built with Rust and ratatui. Streams lossless
 
 - [Rust](https://rustup.rs/) (edition 2024)
 - [mpv](https://mpv.io/) — audio playback
-- [Python 3.10+](https://www.python.org/) with [tidalapi](https://github.com/EbbLabs/python-tidal)
+- [Python 3.10+](https://www.python.org/) with [tidalapi](https://github.com/EbbLabs/python-tidal) — only for the first login
 - [Kitty terminal](https://sw.kovidgoyal.net/kitty/) — for album art (optional)
 
-### Python dependency
+### Python, for the first login
+
+Tidal has no public client ID, so tuidal reads the one that ships with tidalapi the first time you log in, and remembers it in `~/.config/tidal-tui/oauth_client.json`. Everything else is Rust.
 
 ```bash
-pip install tidalapi
+python3 -m venv .venv
+.venv/bin/pip install tidalapi
+export TUIDAL_PYTHON_PATH="$PWD/.venv/bin/python"
 ```
+
+Without `TUIDAL_PYTHON_PATH`, tuidal uses `python3` from your PATH.
 
 ---
 
@@ -45,12 +51,6 @@ cd tuidal
 cargo build --release
 ```
 
-Copy `tidal.py` to the same directory as the binary:
-
-```bash
-cp tidal.py target/release/
-```
-
 Or run directly from the project root with `cargo run`.
 
 ---
@@ -60,51 +60,10 @@ Or run directly from the project root with `cargo run`.
 Enter a development shell with all dependencies:
 
 ```bash
-nix-shell -p rustup mpv pkg-config openssl
+nix-shell -p rustup mpv pkg-config dbus
 ```
 
-For Python with tidalapi, use a virtual environment (see below) or add it to your shell:
-
-```nix
-# shell.nix
-{ pkgs ? import <nixpkgs> {} }:
-pkgs.mkShell {
-  buildInputs = with pkgs; [
-    rustup
-    mpv
-    pkg-config
-    openssl
-    python3
-  ];
-  PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
-}
-```
-
-Then install tidalapi inside the shell:
-
-```bash
-pip install tidalapi --break-system-packages
-```
-
-Or use a virtual environment (recommended on NixOS):
-
-```bash
-python3 -m venv ~/my_python
-~/my_python/bin/pip install tidalapi
-```
-
-### Python Executable Path (`TUIDAL_PYTHON_PATH`)
-
-By default, tuidal uses `python3` as the executable. You can specify a custom Python interpreter **without modifying the code** by setting the environment variable `TUIDAL_PYTHON_PATH` before running tuidal.
-
-**Example:**
-
-```bash
-export TUIDAL_PYTHON_PATH="/home/youruser/my_python/bin/python3"
-cargo run # or ./target/release/tuidal
-```
-
-If not set, tuidal defaults to running `python3` from your system PATH. This makes tuidal portable across environments, virtualenvs, and OS distributions.
+For the first login, create the virtual environment described above.
 
 ---
 
@@ -122,23 +81,9 @@ tuidal never sees your password: you log in on Tidal's own page. The session is 
 
 ### Code login (AAC only)
 
-Press `D` for a short code to enter at `link.tidal.com`, or run `python3 tidal.py auth start`. This is handy when you can't copy an address between browser and terminal, but Tidal may only serve AAC 320 kbps to these sessions.
+Press `D` for a short code to enter at `link.tidal.com`. This is handy when you can't copy an address between browser and terminal, but Tidal may only serve AAC 320 kbps to these sessions.
 
-### Check if you are logged in
-
-```bash
-python3 tidal.py auth poll
-```
-
-If logged in:
-```json
-{"authenticated": true}
-```
-
-If not logged in:
-```json
-{"authenticated": false, "pending": false}
-```
+### Staying logged in
 
 Sessions are reused automatically on subsequent runs. If the session expires, press `L` inside the TUI.
 
@@ -191,14 +136,13 @@ tuidal/
 │   ├── app.rs        # Application state and background tasks
 │   ├── ui.rs         # Terminal UI rendering (ratatui)
 │   ├── session.rs        # Tidal login, token refresh and API requests
-│   ├── tidal.rs          # Tidal client — playback, and tidal.py for the rest
+│   ├── tidal.rs          # Tidal client — search, library and playback
 │   ├── player.rs         # mpv subprocess wrapper (Unix IPC socket)
 │   ├── api.rs            # Local Axum HTTP API server (port 7837)
 │   ├── i18n.rs           # Localization (ES, EN, DE, RO)
 │   ├── log.rs            # Cache-scoped debug logger
 │   └── media_controls.rs # OS media keys & Now Playing (souvlaki)
 ├── raycast/              # Raycast extension
-├── tidal.py              # Python bridge to tidalapi
 └── Cargo.toml
 ```
 
@@ -206,17 +150,13 @@ tuidal/
 
 ## How It Works
 
-tuidal is being moved from a Python bridge to Rust:
-
 ```
-Rust TUI  ──login, playback──────────────►  Tidal API
-(ratatui) ──search, library──►  tidal.py ──►  Tidal API
-                               (tidalapi)
+Rust TUI ──► session.rs ──HTTPS──► Tidal API
+(ratatui)    (login, token)
+    └──────► player.rs ──IPC socket──► mpv ──► your sound card
 ```
 
-Login, token refresh and playback talk to Tidal directly from Rust (`src/session.rs`). Search and library calls still go through `tidal.py` and [tidalapi](https://github.com/EbbLabs/python-tidal), using one-shot CLI arguments and JSON on stdout.
-
-Both sides share the same session file. Rust refreshes the token before it starts `tidal.py`, so only one process ever uses the refresh token.
+`src/session.rs` logs in, refreshes the token and sends requests. `src/tidal.rs` builds search, library and playback on top of it. The endpoints are the ones [tidalapi](https://github.com/EbbLabs/python-tidal) uses.
 
 ---
 
@@ -240,6 +180,6 @@ Tuidal automatically hosts a local REST API on port `7837` that allows you to in
 
 - Audio quality depends on your Tidal subscription. If HiRes is unavailable for a track, tuidal automatically falls back to Lossless, then High.
 - Album art requires the Kitty terminal. In other terminals, a placeholder is shown.
-- This project uses tidalapi, an unofficial Tidal API client. Use it only for personal use and in accordance with Tidal's terms of service.
+- This project uses Tidal's unofficial API. Use it only for personal use and in accordance with Tidal's terms of service.
 
 ---

@@ -1,7 +1,7 @@
 //! session.rs — Tidal login, token refresh and authenticated requests.
 //!
-//! The session file is shared with tidal.py, which still serves search and library calls.
-//! It is re-read before every request, so a login or refresh done by either side is picked up.
+//! The session file is re-read before every request, so a login or refresh done by another
+//! tuidal is picked up. It keeps tidalapi's format, so existing logins carry over.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,8 +19,7 @@ use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use tokio::process::Command;
 
-/// Refresh this long before expiry. Must stay above tidalapi's own 60 s margin, so that
-/// tidal.py is always handed a token it does not need to refresh itself.
+/// Refresh this long before expiry.
 const REFRESH_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 const ABUSE_BACKOFF: Duration = Duration::from_secs(30 * 60);
@@ -30,12 +29,11 @@ const SCOPE: &str = "r_usr w_usr w_sub";
 /// desktop browser shows "page not found", but its address holds the login code.
 const REDIRECT_URI: &str = "https://tidal.com/android/login/auth";
 
-// Same client headers as tidalapi, so both halves of the app look like one client.
+// The client headers tidalapi sends.
 const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 12; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36";
 const CLIENT_VERSION: &str = "2025.7.16";
 
-/// Prints tidalapi's OAuth client. A refresh token only works with the client that issued it,
-/// so while tidal.py shares the session both sides must use the same one.
+/// Prints tidalapi's OAuth client. Tidal has no public one, so it is not part of this repository.
 const CLIENT_SCRIPT: &str = "\
 import json, tidalapi
 c = tidalapi.Config()
@@ -162,6 +160,7 @@ impl Stored {
 #[derive(Debug, Clone)]
 struct Account {
     access_token: String,
+    user_id: u64,
     session_id: String,
     country_code: String,
 }
@@ -177,8 +176,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(python_path: String) -> Self {
-        // tidal.py uses ~/.config on every platform, so this can't be dirs::config_dir().
+    pub fn new() -> Self {
+        let python_path = std::env::var("TUIDAL_PYTHON_PATH").unwrap_or_else(|_| "python3".into());
+        // Existing sessions live in ~/.config on every platform, so this can't be dirs::config_dir().
         let file = dirs::home_dir()
             .unwrap_or_default()
             .join(".config/tidal-tui/tidalapi_session.json");
@@ -213,9 +213,8 @@ impl Session {
         self.account().await.map(|_| ())
     }
 
-    /// Makes sure the session file holds a fresh token, before handing it to tidal.py.
-    pub async fn ensure_fresh(self: &Arc<Self>) -> Result<()> {
-        self.fresh_session().await.map(|_| ())
+    pub async fn user_id(self: &Arc<Self>) -> Result<u64> {
+        self.account().await.map(|account| account.user_id)
     }
 
     /// GET an API path as the logged-in user.
@@ -241,6 +240,7 @@ impl Session {
         let account = Account {
             // `request` may have refreshed, so key on what is stored now.
             access_token: self.read()?.access_token().to_string(),
+            user_id: info["userId"].as_u64().unwrap_or_default(),
             session_id: info["sessionId"].as_str().unwrap_or_default().to_string(),
             country_code: info["countryCode"]
                 .as_str()
@@ -379,7 +379,7 @@ impl Session {
         }
 
         let pkce = stored.0["is_pkce"]["data"].as_bool().unwrap_or(false);
-        let (id, secret) = self.oauth_client(pkce).await?;
+        let (id, secret) = self.oauth_client(pkce, false).await?;
         let (status, body) = self
             .post_auth("token", &[
                 ("grant_type", "refresh_token"),
@@ -417,7 +417,7 @@ impl Session {
     // ── Device login ──────────────────────────────────────────────────────────
 
     pub async fn start_login(&self) -> Result<DeviceLogin> {
-        let (id, _) = self.oauth_client(false).await?;
+        let (id, _) = self.oauth_client(false, true).await?;
         let (status, body) = self
             .post_auth("device_authorization", &[("client_id", &id), ("scope", SCOPE)])
             .await?;
@@ -441,7 +441,7 @@ impl Session {
 
     /// Waits for the user to approve the login, then saves the session.
     pub async fn finish_login(&self, login: &DeviceLogin) -> Result<()> {
-        let (id, secret) = self.oauth_client(false).await?;
+        let (id, secret) = self.oauth_client(false, false).await?;
         let deadline = Instant::now() + login.expires_in;
         let mut interval = login.interval;
 
@@ -485,7 +485,7 @@ impl Session {
 
     /// Tidal only serves lossless audio to sessions created this way.
     pub async fn start_browser_login(&self) -> Result<BrowserLogin> {
-        let (id, _) = self.oauth_client(true).await?;
+        let (id, _) = self.oauth_client(true, true).await?;
         let verifier = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
         let unique_key = format!("{:016x}", u64::from_ne_bytes(random_bytes()?));
@@ -507,7 +507,7 @@ impl Session {
     /// Trades the code in the pasted address for a session. The code works only once.
     pub async fn finish_browser_login(&self, login: &BrowserLogin, pasted: &str) -> Result<()> {
         let code = login_code(pasted)?;
-        let (id, _) = self.oauth_client(true).await?;
+        let (id, _) = self.oauth_client(true, false).await?;
         let (status, body) = self
             .post_auth("token", &[
                 ("grant_type", "authorization_code"),
@@ -556,7 +556,34 @@ impl Session {
         Ok((status, serde_json::from_str(&text).unwrap_or_default()))
     }
 
-    async fn oauth_client(&self, pkce: bool) -> Result<(String, String)> {
+    /// Tidal's OAuth client. Read from tidalapi once and remembered, so Python is only needed
+    /// for the first login. Logins ask tidalapi again, in case an update brought a new client.
+    async fn oauth_client(&self, pkce: bool, login: bool) -> Result<(String, String)> {
+        let pick = |clients: &Value| {
+            let client = &clients[if pkce { "pkce" } else { "device" }];
+            Some((client[0].as_str()?.to_string(), client[1].as_str()?.to_string()))
+        };
+        let file = self.file.with_file_name("oauth_client.json");
+        let saved = fs::read(&file).ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .and_then(|clients| pick(&clients));
+        if let (Some(client), false) = (&saved, login) {
+            return Ok(client.clone());
+        }
+        match self.tidalapi_clients().await {
+            Ok(clients) if pick(&clients).is_some() => {
+                if let Err(e) = write_private(&file, &clients.to_string()) {
+                    crate::log::log_debug("session", &format!("could not save the OAuth client: {e}"));
+                }
+                Ok(pick(&clients).unwrap())
+            }
+            result => saved.ok_or_else(|| result.err().unwrap_or_else(|| {
+                TidalError::Other(format!("tidalapi is not usable from {}", self.python_path))
+            })),
+        }
+    }
+
+    async fn tidalapi_clients(&self) -> Result<Value> {
         let output = Command::new(&self.python_path)
             .args(["-c", CLIENT_SCRIPT])
             .stdin(Stdio::null())
@@ -564,15 +591,10 @@ impl Session {
             .output()
             .await
             .map_err(|e| TidalError::Other(format!("could not run {}: {e}", self.python_path)))?;
-        let clients: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        let client = &clients[if pkce { "pkce" } else { "device" }];
-        match (client[0].as_str(), client[1].as_str()) {
-            (Some(id), Some(secret)) => Ok((id.to_string(), secret.to_string())),
-            _ => {
-                crate::log::log_debug("session", String::from_utf8_lossy(&output.stderr).trim());
-                Err(TidalError::Other(format!("tidalapi is not usable from {}", self.python_path)))
-            }
+        if !output.status.success() {
+            crate::log::log_debug("session", String::from_utf8_lossy(&output.stderr).trim());
         }
+        Ok(serde_json::from_slice(&output.stdout).unwrap_or_default())
     }
 
     // ── Session file ──────────────────────────────────────────────────────────
@@ -586,21 +608,23 @@ impl Session {
         Ok(stored)
     }
 
-    /// Writes to a private temp file and renames it, so tidal.py never sees half a session.
     fn write(&self, stored: &Stored) -> Result<()> {
-        let save = || -> std::io::Result<()> {
-            if let Some(dir) = self.file.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            let tmp = self.file.with_extension(format!("tmp{}", std::process::id()));
-            let _ = fs::remove_file(&tmp);
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            file.write_all(stored.0.to_string().as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &self.file)
-        };
-        save().map_err(|e| TidalError::Other(format!("could not save the Tidal session: {e}")))
+        write_private(&self.file, &stored.0.to_string())
+            .map_err(|e| TidalError::Other(format!("could not save the Tidal session: {e}")))
     }
+}
+
+/// Writes to a private temp file and renames it, so nobody reads half a file.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -624,11 +648,15 @@ pub(crate) mod tests {
         pub token_forms: Mutex<Vec<HashMap<String, String>>>,
         pub api_replies: Mutex<HashMap<String, VecDeque<Reply>>>,
         pub api_calls: Mutex<Vec<(String, String)>>,
+        pub api_queries: Mutex<Vec<(String, String)>>,
     }
 
     impl Mock {
         pub fn on(&self, path: &str, status: u16, body: Value) {
             self.api_replies.lock().unwrap().entry(path.into()).or_default().push_back((status, body));
+        }
+        pub fn queries(&self, path: &str) -> Vec<String> {
+            self.api_queries.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, q)| q.clone()).collect()
         }
         pub fn paths(&self) -> Vec<String> {
             self.api_calls.lock().unwrap().iter().map(|(path, _)| path.clone()).collect()
@@ -651,6 +679,7 @@ pub(crate) mod tests {
         let path = req.uri().path().trim_start_matches("/v1/").to_string();
         let auth = req.headers()["authorization"].to_str().unwrap().to_string();
         mock.api_calls.lock().unwrap().push((path.clone(), auth));
+        mock.api_queries.lock().unwrap().push((path.clone(), req.uri().query().unwrap_or_default().to_string()));
         if path == "sessions" {
             return reply((200, json!({"sessionId": "sid", "countryCode": "RO", "userId": 1})));
         }
@@ -723,7 +752,7 @@ pub(crate) mod tests {
         let calls: Vec<_> = (0..8)
             .map(|_| {
                 let session = session.clone();
-                tokio::spawn(async move { session.ensure_fresh().await })
+                tokio::spawn(async move { session.fresh_session().await })
             })
             .collect();
         for call in calls {
@@ -746,7 +775,7 @@ pub(crate) mod tests {
     async fn refresh_finishes_even_if_the_caller_goes_away() {
         let (session, mock, _dir) = mock_session(Some(-10)).await;
         mock.token_replies.lock().unwrap().push_back(new_token(2));
-        let caller = { let s = session.clone(); tokio::spawn(async move { s.ensure_fresh().await }) };
+        let caller = { let s = session.clone(); tokio::spawn(async move { s.fresh_session().await }) };
         while mock.token_forms.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -782,7 +811,7 @@ pub(crate) mod tests {
     async fn failed_early_refresh_keeps_a_token_that_still_works() {
         let (session, mock, _dir) = mock_session(Some(120)).await;
         mock.token_replies.lock().unwrap().push_back((503, json!({})));
-        session.ensure_fresh().await.unwrap();
+        session.fresh_session().await.unwrap();
         assert_eq!(session.read().unwrap().access_token(), "access-1");
     }
 
@@ -802,7 +831,7 @@ pub(crate) mod tests {
             assert!(matches!(session.get("tracks/1", &[]).await, Err(TidalError::BackingOff(_))));
             let sent = mock.paths().len();
             assert!(matches!(session.get("tracks/1", &[]).await, Err(TidalError::BackingOff(_))));
-            assert!(matches!(session.ensure_fresh().await, Err(TidalError::BackingOff(_))));
+            assert!(matches!(session.fresh_session().await, Err(TidalError::BackingOff(_))));
             assert_eq!(mock.paths().len(), sent);
         }
     }
@@ -857,7 +886,7 @@ pub(crate) mod tests {
         mock.token_replies.lock().unwrap().extend([token, new_token(2)]);
         let login = session.start_browser_login().await.unwrap();
         session.finish_browser_login(&login, "https://tidal.com/x?code=abc").await.unwrap();
-        session.ensure_fresh().await.unwrap();
+        session.fresh_session().await.unwrap();
         let form = mock.token_forms.lock().unwrap()[1].clone();
         assert_eq!((form["client_id"].as_str(), form["client_secret"].as_str()), ("pkce-id", "pkce-secret"));
         assert_eq!(session.read().unwrap().0["is_pkce"]["data"], true);
@@ -879,5 +908,23 @@ pub(crate) mod tests {
         let login = session.start_login().await.unwrap();
         assert!(session.finish_login(&login).await.is_err());
         assert_eq!(mock.token_forms.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn python_is_only_needed_for_the_first_login() {
+        let (session, mock, dir) = mock_session(Some(-10)).await;
+        session.oauth_client(false, false).await.unwrap();
+        let saved = dir.0.join("oauth_client.json");
+        assert_eq!(fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let no_python = Session::with("/nonexistent/python".into(), session.file.clone(), session.endpoints.clone());
+        mock.token_replies.lock().unwrap().push_back(new_token(2));
+        Arc::new(no_python).fresh_session().await.unwrap();
+        assert_eq!(mock.token_forms.lock().unwrap()[0]["client_secret"], "device-secret");
+
+        let no_python = Session::with("/nonexistent/python".into(), session.file.clone(), session.endpoints.clone());
+        assert!(no_python.start_browser_login().await.unwrap().url.contains("client_id=pkce-id"));
+        fs::remove_file(saved).unwrap();
+        assert!(matches!(no_python.start_browser_login().await, Err(TidalError::Other(_))));
     }
 }

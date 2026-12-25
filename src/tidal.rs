@@ -1,12 +1,10 @@
-//! tidal.rs — Cliente de Tidal. La reproducción habla con la API directamente (session.rs);
-//! la búsqueda y la biblioteca todavía llaman a tidal.py y parsean el JSON que devuelve.
+//! tidal.rs — Cliente de Tidal: búsqueda, biblioteca y reproducción sobre session.rs.
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::process::Command;
 
 use crate::session::{Session, TidalError};
 
@@ -151,12 +149,108 @@ pub struct Mix {
     pub sub_title: Option<String>,
 }
 
+// ─── Respuestas de Tidal ──────────────────────────────────────────────────────
+
+/// Entries asked for per request: the most Tidal allows. Its order isn't stable between
+/// requests, so small pages repeat some entries and lose others.
+const PAGE_SIZE: u64 = 10_000;
+/// Stops paging if Tidal ever reports a nonsensical total.
+const MAX_PAGES: usize = 20;
+
+/// The artist list can be missing, e.g. on removed tracks; `artist` alone is the fallback.
+fn parse_artists(json: &Value) -> Vec<Artist> {
+    let parse = |a: &Value| Some(Artist { id: a["id"].as_u64()?, name: a["name"].as_str()?.to_string() });
+    let artists: Vec<Artist> = json["artists"].as_array().into_iter().flatten().filter_map(parse).collect();
+    if artists.is_empty() { parse(&json["artist"]).into_iter().collect() } else { artists }
+}
+
+fn thumbnail(album: &Value) -> Option<String> {
+    album["cover"].as_str().map(|id| cover_url(id, 320))
+}
+
+fn parse_track(json: &Value) -> Option<Track> {
+    let album = &json["album"];
+    Some(Track {
+        id:            json["id"].as_u64()?,
+        title:         json["title"].as_str()?.to_string(),
+        duration:      json["duration"].as_u64().unwrap_or(0),
+        track_number:  json["trackNumber"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        artists:       parse_artists(json),
+        album:         Album {
+            id:        album["id"].as_u64().unwrap_or(0),
+            title:     album["title"].as_str().unwrap_or_default().to_string(),
+            cover_url: thumbnail(album),
+        },
+        audio_quality: json["audioQuality"].as_str().map(str::to_string),
+        explicit:      json["explicit"].as_bool(),
+    })
+}
+
+fn parse_album(json: &Value) -> Option<FavAlbum> {
+    Some(FavAlbum {
+        id:               json["id"].as_u64()?,
+        title:            json["title"].as_str()?.to_string(),
+        number_of_tracks: json["numberOfTracks"].as_u64().unwrap_or(0) as u32,
+        duration:         json["duration"].as_u64().unwrap_or(0),
+        artists:          parse_artists(json),
+        cover_url:        thumbnail(json),
+    })
+}
+
+fn parse_playlist(json: &Value) -> Option<Playlist> {
+    let text = |key: &str| json[key].as_str().map(str::to_string);
+    Some(Playlist {
+        uuid:             text("uuid")?,
+        title:            text("title")?,
+        number_of_tracks: json["numberOfTracks"].as_u64().unwrap_or(0) as u32,
+        duration:         json["duration"].as_u64().unwrap_or(0),
+        playlist_type:    text("type").unwrap_or_else(|| "USER".into()),
+        public_playlist:  json["publicPlaylist"].as_bool(),
+        image:            text("image"),
+        square_image:     text("squareImage"),
+    })
+}
+
+/// Entries come bare, or wrapped as `{"type": "track", "item": {...}}`. Videos can't be played here.
+fn parse_items<T>(list: &Value, parse: fn(&Value) -> Option<T>) -> Vec<T> {
+    list["items"].as_array().into_iter().flatten()
+        .filter_map(|entry| match entry.get("item") {
+            Some(_) if entry["type"] == "video" => None,
+            Some(item) => parse(item),
+            None => parse(entry),
+        })
+        .collect()
+}
+
+/// Tidal describes a page as rows of modules, each holding one list.
+fn page_modules(page: &Value) -> impl Iterator<Item = &Value> {
+    page["rows"].as_array().into_iter().flatten()
+        .flat_map(|row| row["modules"].as_array().into_iter().flatten())
+}
+
+/// The mixes that hold music, each with its `mixType`.
+fn parse_mixes(page: &Value) -> Vec<(Mix, &str)> {
+    page_modules(page)
+        .filter(|module| module["type"] == "MIX_LIST")
+        .flat_map(|module| module["pagedList"]["items"].as_array().into_iter().flatten())
+        .filter_map(|mix| {
+            let kind = mix["mixType"].as_str().unwrap_or_default();
+            if kind.starts_with("VIDEO") { return None; }
+            Some((Mix {
+                id:        mix["id"].as_str()?.to_string(),
+                title:     mix["title"].as_str()?.to_string(),
+                sub_title: mix["subTitle"].as_str().map(str::to_string),
+            }, kind))
+        })
+        .collect()
+}
+
 // ─── Reproducción ─────────────────────────────────────────────────────────────
 
 const COVER_BASE: &str = "https://resources.tidal.com/images/";
 
-fn cover_url(cover_id: &str) -> String {
-    format!("{COVER_BASE}{}/640x640.jpg", cover_id.replace('-', "/"))
+fn cover_url(cover_id: &str, size: u32) -> String {
+    format!("{COVER_BASE}{}/{size}x{size}.jpg", cover_id.replace('-', "/"))
 }
 
 /// The player-sized version of a track list thumbnail. Only Tidal's own image URLs are
@@ -219,88 +313,110 @@ pub struct TidalClient {
     pub quality:     Quality,
     /// Shared by every clone, so there is one refresh lock and one backoff for the whole app.
     pub session:     Arc<Session>,
-    script_path:     String,
-    python_path:     String,
 }
 
 impl TidalClient {
     pub fn new() -> Self {
-        let script_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("tidal.py")))
-            .filter(|p| p.exists())
-            .or_else(|| std::env::current_dir().ok().map(|d| d.join("tidal.py")))
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "tidal.py".to_string());
-
-        let python_path = std::env::var("TUIDAL_PYTHON_PATH").unwrap_or_else(|_| "python3".to_string());
-
-        let session = Arc::new(Session::new(python_path.clone()));
-
-        Self { quality: Quality::Lossless, session, script_path, python_path }
+        Self { quality: Quality::Lossless, session: Arc::new(Session::new()) }
     }
 
     pub fn with_quality(&self, quality: Quality) -> Self {
-        Self { quality, ..self.clone() }
+        Self { quality, session: self.session.clone() }
     }
 
-    async fn run(&self, args: &[&str]) -> Result<String> {
-        // tidal.py must never refresh the token itself: two processes doing it would
-        // invalidate each other's refresh token and log the user out.
-        self.session.ensure_fresh().await?;
-        let output = Command::new(&self.python_path)
-            .arg(&self.script_path)
-            .args(args)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| anyhow!(
-                "No se pudo ejecutar python3: {e}\n¿Está tidal.py en '{}'?",
-                self.script_path
-            ))?;
-
-        if !output.stderr.is_empty() {
-            crate::log::log_debug("tidal.py", String::from_utf8_lossy(&output.stderr).trim());
+    /// Fetches a whole list, however many pages it takes.
+    async fn get_all<T>(&self, path: &str, query: &[(&str, &str)], parse: fn(&Value) -> Option<T>) -> Result<Vec<T>> {
+        let mut found = Vec::new();
+        let mut offset = 0;
+        for _ in 0..MAX_PAGES {
+            let (limit, start) = (PAGE_SIZE.to_string(), offset.to_string());
+            let mut full = vec![("limit", limit.as_str()), ("offset", start.as_str())];
+            full.extend_from_slice(query);
+            let page = self.session.get(path, &full).await?;
+            found.extend(parse_items(&page, parse));
+            // Tidal leaves unavailable entries out of a page, so its length says nothing
+            // about where the next one starts.
+            offset += page["limit"].as_u64().filter(|n| *n > 0).unwrap_or(PAGE_SIZE);
+            if offset >= page["totalNumberOfItems"].as_u64().unwrap_or(0) { break; }
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if stdout.is_empty() {
-            return Err(anyhow!("tidal.py no produjo output"));
-        }
-        Ok(stdout)
+        Ok(found)
     }
 
-   pub async fn get_favorite_tracks(&self) -> Result<Vec<Track>> {
-        let stdout = self.run(&["fav_tracks"]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
+    // ── Búsqueda y biblioteca ─────────────────────────────────────────────────
+
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        let found = self.session.get("search", &[
+            ("query", query), ("types", "TRACKS"), ("limit", &limit.to_string()), ("offset", "0"),
+        ]).await?;
+        Ok(parse_items(&found["tracks"], parse_track))
+    }
+
+    /// Newest first.
+    async fn favorites<T>(&self, kind: &str, parse: fn(&Value) -> Option<T>) -> Result<Vec<T>> {
+        let user = self.session.user_id().await?;
+        let newest_first = [("order", "DATE"), ("orderDirection", "DESC")];
+        self.get_all(&format!("users/{user}/favorites/{kind}"), &newest_first, parse).await
+    }
+
+    pub async fn get_favorite_tracks(&self) -> Result<Vec<Track>> {
+        self.favorites("tracks", parse_track).await
     }
 
     pub async fn get_favorite_albums(&self) -> Result<Vec<FavAlbum>> {
-        let stdout = self.run(&["fav_albums"]).await?;
-        let albums: Vec<FavAlbum> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(albums)
+        self.favorites("albums", parse_album).await
     }
 
     pub async fn get_album_tracks(&self, album_id: u64) -> Result<Vec<Track>> {
-        let stdout = self.run(&["album_tracks", &album_id.to_string()]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
+        self.get_all(&format!("albums/{album_id}/tracks"), &[], parse_track).await
     }
 
-    // ── API ───────────────────────────────────────────────────────────────────
-
-    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
-        let limit_str = limit.to_string();
-        let stdout = self.run(&["search", query, &limit_str]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
+    pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>> {
+        let user = self.session.user_id().await?;
+        self.get_all(&format!("users/{user}/playlists"), &[], parse_playlist).await
     }
+
+    pub async fn get_playlist_tracks(&self, uuid: &str) -> Result<Vec<Track>> {
+        // The id can come from the HTTP API and ends up in the path.
+        if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(anyhow!("invalid playlist id"));
+        }
+        self.get_all(&format!("playlists/{uuid}/tracks"), &[], parse_track).await
+    }
+
+    async fn mixes_page(&self) -> Result<Value> {
+        Ok(self.session.get("pages/my_collection_my_mixes", &[("deviceType", "BROWSER")]).await?)
+    }
+
+    pub async fn get_user_mixes(&self) -> Result<Vec<Mix>> {
+        Ok(parse_mixes(&self.mixes_page().await?).into_iter().map(|(mix, _)| mix).collect())
+    }
+
+    pub async fn get_mix_tracks(&self, mix_id: &str) -> Result<Vec<Track>> {
+        let page = self.session.get("pages/mix", &[("mixId", mix_id), ("deviceType", "BROWSER")]).await?;
+        Ok(page_modules(&page)
+            .filter(|module| module["type"] != "VIDEO_LIST")
+            .find(|module| module["pagedList"].is_object())
+            .map(|module| parse_items(&module["pagedList"], parse_track))
+            .unwrap_or_default())
+    }
+
+    /// The "New Releases" mix. Not every account has one, so the first mix stands in for it.
+    pub async fn get_new_releases(&self) -> Result<Vec<Track>> {
+        let page = self.mixes_page().await?;
+        let mixes = parse_mixes(&page);
+        let mix = mixes.iter().find(|(_, kind)| *kind == "NEW_RELEASE_MIX").or(mixes.first());
+        match mix {
+            Some((mix, _)) => self.get_mix_tracks(&mix.id).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_track_radio(&self, track_id: u64) -> Result<Vec<Track>> {
+        let radio = self.session.get(&format!("tracks/{track_id}/radio"), &[("limit", "100")]).await?;
+        Ok(parse_items(&radio, parse_track))
+    }
+
+    // ── Reproducción ──────────────────────────────────────────────────────────
 
     /// Finds a playable URL, stepping down in quality when Tidal can't serve the chosen one.
     pub async fn get_stream_info(&self, track_id: u64) -> Result<StreamInfo> {
@@ -336,49 +452,7 @@ impl TidalClient {
     pub async fn get_cover(&self, track_id: u64) -> Result<CoverInfo> {
         let track = self.session.get(&format!("tracks/{track_id}"), &[]).await?;
         let id = track["album"]["cover"].as_str().ok_or_else(|| anyhow!("the album has no cover"))?;
-        Ok(CoverInfo { url: cover_url(id) })
-    }
-
-    pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>> {
-        let stdout = self.run(&["playlists"]).await?;
-        let playlists: Vec<Playlist> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(playlists)
-    }
-
-    pub async fn get_playlist_tracks(&self, uuid: &str) -> Result<Vec<Track>> {
-        let stdout = self.run(&["playlist_tracks", uuid]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
-    }
-
-    pub async fn get_user_mixes(&self) -> Result<Vec<Mix>> {
-        let stdout = self.run(&["mixes"]).await?;
-        let mixes: Vec<Mix> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(mixes)
-    }
-
-    pub async fn get_mix_tracks(&self, mix_id: &str) -> Result<Vec<Track>> {
-        let stdout = self.run(&["mix_tracks", mix_id]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
-    }
-
-    pub async fn get_track_radio(&self, track_id: u64) -> Result<Vec<Track>> {
-        let stdout = self.run(&["radio", &track_id.to_string()]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
-    }
-
-    pub async fn get_new_releases(&self) -> Result<Vec<Track>> {
-        let stdout = self.run(&["new_releases"]).await?;
-        let tracks: Vec<Track> = serde_json::from_str(&stdout)
-            .map_err(|e| anyhow!("JSON error: {e}\noutput: {stdout}"))?;
-        Ok(tracks)
+        Ok(CoverInfo { url: cover_url(id, 640) })
     }
 }
 
@@ -398,7 +472,7 @@ mod tests {
     }
 
     fn client(session: Arc<Session>, quality: Quality) -> TidalClient {
-        TidalClient { quality, session, ..TidalClient::new() }
+        TidalClient { quality, session }
     }
 
     #[tokio::test]
@@ -470,6 +544,79 @@ mod tests {
         assert_eq!(large_cover("https://resources.tidal.com/images/ab/cd/320x320.jpg").as_deref(),
                    Some("https://resources.tidal.com/images/ab/cd/640x640.jpg"));
         assert_eq!(large_cover("http://localhost/images/ab/320x320.jpg"), None);
-        assert_eq!(cover_url("ab-cd"), "https://resources.tidal.com/images/ab/cd/640x640.jpg");
+        assert_eq!(cover_url("ab-cd", 640), "https://resources.tidal.com/images/ab/cd/640x640.jpg");
+    }
+
+    fn track(id: u64) -> Value {
+        json!({"id": id, "title": "T", "duration": 61, "trackNumber": 3, "explicit": true, "audioQuality": "LOSSLESS",
+               "artists": [{"id": 5, "name": "A"}, {"id": 6, "name": "B"}],
+               "album": {"id": 9, "title": "Al", "cover": "ab-cd"}})
+    }
+
+    #[test]
+    fn incomplete_tracks_do_not_hide_the_rest_of_a_list() {
+        let bare = json!({"id": 2, "title": "Removed", "album": null, "artists": [], "artist": {"id": 7, "name": "C"}});
+        let list = json!({"items": [track(1), bare, {"title": "no id"}, null]});
+        let tracks = parse_items(&list, parse_track);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!((tracks[0].artist_names().as_str(), tracks[0].duration_str().as_str()), ("A, B", "1:01"));
+        assert_eq!(tracks[0].album.cover_url.as_deref(), Some("https://resources.tidal.com/images/ab/cd/320x320.jpg"));
+        assert_eq!((tracks[1].artist_names().as_str(), &tracks[1].album.cover_url), ("C", &None));
+    }
+
+    #[tokio::test]
+    async fn long_lists_are_fetched_page_by_page() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        let path = "users/1/favorites/tracks";
+        // The first page is short because Tidal leaves unavailable tracks out.
+        mock.on(path, 200, json!({"limit": 1000, "totalNumberOfItems": 1500, "items": [{"created": "x", "item": track(1)}]}));
+        mock.on(path, 200, json!({"limit": 1000, "totalNumberOfItems": 1500, "items": [{"created": "x", "item": track(2)}]}));
+        let tracks = client(session, Quality::Lossless).get_favorite_tracks().await.unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(mock.paths(), ["sessions", path, path]);
+    }
+
+    fn mixes(kinds: &[&str]) -> Value {
+        let items: Vec<_> = kinds.iter().map(|k| json!({"id": format!("id-{k}"), "title": k, "subTitle": "s", "mixType": k})).collect();
+        json!({"rows": [{"modules": [{"type": "MIX_LIST", "pagedList": {"items": items}}]}]})
+    }
+
+    fn mix_page(kind: &str, items: Value) -> Value {
+        json!({"rows": [{"modules": [{"type": "MIX_HEADER", "mix": {}}]},
+                        {"modules": [{"type": kind, "pagedList": {"items": items}}]}]})
+    }
+
+    #[tokio::test]
+    async fn new_releases_finds_its_mix_or_falls_back_to_the_first() {
+        for (kinds, expected) in [(vec!["DAILY_MIX", "NEW_RELEASE_MIX"], 2), (vec!["VIDEO_DAILY_MIX", "DAILY_MIX"], 1), (vec![], 0)] {
+            let (session, mock, _dir) = mock_session(Some(3600)).await;
+            mock.on("pages/my_collection_my_mixes", 200, mixes(&kinds));
+            mock.on("pages/mix", 200, mix_page("TRACK_LIST", json!([track(1)])));
+            let tracks = client(session, Quality::Lossless).get_new_releases().await.unwrap();
+            assert_eq!(tracks.len(), expected.min(1));
+            assert_eq!(mock.queries("pages/mix").iter().any(|q| q.contains("mixId=id-NEW_RELEASE_MIX")), expected == 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn videos_are_left_out_of_mixes() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        mock.on("pages/my_collection_my_mixes", 200, mixes(&["VIDEO_DAILY_MIX", "DAILY_MIX"]));
+        mock.on("pages/mix", 200, mix_page("VIDEO_LIST", json!([track(1)])));
+        mock.on("pages/mix", 200, mix_page("MIXED_TYPES_LIST", json!([{"type": "video", "item": track(1)}, {"type": "track", "item": track(2)}])));
+        let client = client(session, Quality::Lossless);
+        assert_eq!(client.get_user_mixes().await.unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["id-DAILY_MIX"]);
+        assert!(client.get_mix_tracks("v").await.unwrap().is_empty());
+        assert_eq!(client.get_mix_tracks("m").await.unwrap()[0].id, 2);
+    }
+
+    #[tokio::test]
+    async fn playlist_ids_cannot_reach_other_endpoints() {
+        let (session, mock, _dir) = mock_session(Some(3600)).await;
+        let client = client(session, Quality::Lossless);
+        for bad in ["", "../users/1", "a/b", "a?b"] {
+            assert!(client.get_playlist_tracks(bad).await.is_err());
+        }
+        assert!(mock.paths().is_empty());
     }
 }

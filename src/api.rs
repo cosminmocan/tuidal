@@ -236,9 +236,7 @@ async fn handle_library(
     State(s): State<ApiState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let client    = s.tidal();
-    let playlists = client.get_user_playlists().await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mixes     = client.get_user_mixes().await
+    let (playlists, mixes) = tokio::try_join!(client.get_user_playlists(), client.get_user_mixes())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "playlists": playlists, "mixes": mixes })))
 }

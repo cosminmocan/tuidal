@@ -8,7 +8,7 @@ This document provides a comprehensive overview of the **Tuidal** project, its a
 
 ### Core Tech Stack
 - **Rust (Backend/UI):** Built with `ratatui` for the TUI and `tokio` for asynchronous task management.
-- **Python (Tidal Bridge):** Uses `tidalapi` via a bridge script (`tidal.py`) for search and library calls. Login, token refresh and playback are native Rust (`src/session.rs`).
+- **Tidal client:** Native Rust. `src/session.rs` does login, token refresh and requests; `src/tidal.rs` does search, library and playback.
 - **Axum (HTTP API):** A built-in local REST server (port `7837`) for external control (e.g., Raycast).
 - **MPV:** Used as the underlying audio engine for playback.
 - **Souvlaki:** Cross-platform media key support (MPRIS on Linux, Now Playing on macOS).
@@ -31,7 +31,7 @@ Tuidal employs a multi-process architecture to ensure a responsive UI while hand
 [MPV Subprocess] ◀──Unix Socket── [ player.rs ]                     [ tidal.rs ]
                                                                           │
                                                                           ▼
-[ Tidal API ]      ◀────────── [ tidalapi (Python) ] ◀──CLI/JSON── [ tidal.py ]
+[ Tidal API ]      ◀───────────────HTTPS─────────────────────────── [ session.rs ]
 ```
 
 ### 2. State Management (`src/app.rs`)
@@ -57,10 +57,10 @@ The project supports multiple languages through `src/i18n.rs`.
 
 ## 🛠 Development Guidelines
 
-### 1. The Python Bridge (`tidal.py`)
-Since Tuidal relies on `python-tidal`, ensure your environment has the library installed. 
-- Use `TUIDAL_PYTHON_PATH` to point to a specific virtualenv if needed.
-- `tidal.py` communicates exclusively via JSON on stdout. Do not print debugging information to stdout in the Python script.
+### 1. The Tidal client (`src/session.rs`, `src/tidal.rs`)
+- The endpoints and headers follow `python-tidal`, which is the best reference when Tidal changes something.
+- Parsers skip entries they can't read, so one odd track never hides a whole list.
+- Python is only run to read tidalapi's OAuth client (`TUIDAL_PYTHON_PATH`, default `python3`). It is then kept in `~/.config/tidal-tui/oauth_client.json`. Never commit it.
 
 ### 2. Local HTTP API (`src/api.rs`)
 The API allows external tools to control the player.
@@ -90,12 +90,11 @@ The API allows external tools to control the player.
 - `src/ui.rs`: Rendering logic for all TUI components.
 - `src/media_controls.rs`: OS media key and "Now Playing" integration.
 - `src/session.rs`: Tidal login, token refresh, backoff and authenticated requests.
-- `src/tidal.rs`: Tidal client: native playback, plus the wrapper for the Python subprocess.
+- `src/tidal.rs`: Tidal client: search, library, streams and covers.
 - `src/player.rs`: Subprocess management for `mpv`.
 - `src/api.rs`: Axum server implementation.
 - `src/i18n.rs`: Translation tables and localized formatting.
 - `src/log.rs`: Cache-scoped debug file logger (`tuidal.log`).
-- `tidal.py`: Python script interfacing with `tidalapi`.
 - `raycast/`: Source code for the Raycast extension.
 
 ---
