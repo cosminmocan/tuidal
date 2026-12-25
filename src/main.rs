@@ -1,5 +1,6 @@
 mod i18n;
 mod log;
+mod session;
 mod tidal;
 mod ui;
 mod player;
@@ -8,10 +9,13 @@ mod api;
 mod media_controls;
 
 use anyhow::Result;
-use app::{App, AppEvent, ApiStatus, InputMode, Tab};
+use app::{App, AppEvent, ApiStatus, InputMode, LoginPrompt, Tab};
 use crossterm::{
     cursor::Show,
-    event::{self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEvent, KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -22,7 +26,7 @@ use tokio::time::interval;
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste, DisableMouseCapture, Show);
 }
 
 struct TerminalGuard;
@@ -48,7 +52,7 @@ async fn main() -> Result<()> {
     enable_raw_mode()?;
     let guard = TerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -65,12 +69,12 @@ async fn main() -> Result<()> {
     tokio::spawn(api::start_server(
         event_tx,
         api_status.clone(),
-        app.tidal.script_path.clone(),
+        app.tidal.clone(),
         app.shared_quality.clone(),
-        app.tidal.python_path.clone(),
     ));
 
     let result = run_app(&mut terminal, &mut app, event_rx, api_status).await;
+    app.save_config_if_changed();
 
     drop(guard);
 
@@ -86,10 +90,8 @@ async fn run_app<B: ratatui::backend::Backend>(
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
     api_status: Arc<RwLock<ApiStatus>>,
 ) -> Result<()> {
-    let mut ui_tick   = interval(Duration::from_millis(50));
-    let mut auth_tick = interval(Duration::from_secs(5));
+    let mut ui_tick = interval(Duration::from_millis(50));
     let mut mc_tick_count = 0;
-    auth_tick.reset();
 
     loop {
         terminal.draw(|f| ui::draw(f, app))?;
@@ -115,6 +117,7 @@ async fn run_app<B: ratatui::backend::Backend>(
                 mc_tick_count += 1;
                 if mc_tick_count >= 5 {
                     app.update_media_controls();
+                    app.save_config_if_changed();
                     mc_tick_count = 0;
                 }
 
@@ -127,33 +130,60 @@ async fn run_app<B: ratatui::backend::Backend>(
                     }
                 }
 
-                if event::poll(Duration::from_millis(0))?
-                    && let Event::Key(key) = event::read()? {
-                        if key.modifiers == KeyModifiers::CONTROL
-                            && key.code == KeyCode::Char('c')
-                        {
-                            app.player.stop();
-                            return Ok(());
+                // Handle everything that is waiting: a terminal without bracketed paste
+                // sends a pasted address as hundreds of separate key presses.
+                while event::poll(Duration::from_millis(0))? {
+                    match event::read()? {
+                        Event::Key(key) => {
+                            if key.modifiers == KeyModifiers::CONTROL
+                                && key.code == KeyCode::Char('c')
+                            {
+                                app.player.stop();
+                                return Ok(());
+                            }
+                            if matches!(app.login, Some(LoginPrompt::Browser { .. })) {
+                                handle_login(key, app);
+                            } else {
+                                match app.input_mode {
+                                    InputMode::Normal => handle_normal(key.code, app),
+                                    InputMode::Search => handle_search(key, app),
+                                }
+                            }
+                            if app.should_quit {
+                                return Ok(());
+                            }
                         }
-                        match app.input_mode {
-                            InputMode::Normal => handle_normal(key.code, app),
-                            InputMode::Search => handle_search(key, app),
+                        Event::Paste(text) => {
+                            if app.login.is_some() {
+                                app.login_input(&text);
+                            } else if app.input_mode == InputMode::Search {
+                                text.chars().filter(|c| !c.is_control()).for_each(|c| app.search_insert(c));
+                            }
                         }
-                        app.api_dirty = true;
-                        if app.should_quit {
-                            return Ok(());
-                        }
+                        _ => continue,
                     }
-            }
-
-            _ = auth_tick.tick() => {
-                if app.device_code.is_some() && !app.authenticated {
-                    app.poll_auth_bg();
+                    app.api_dirty = true;
                 }
             }
         }
     }
 }
+
+fn handle_login(key: KeyEvent, app: &mut App) {
+    match key.code {
+        KeyCode::Esc => app.cancel_login(),
+        KeyCode::Enter => app.submit_login_bg(),
+        KeyCode::Backspace => app.login_backspace(),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => app.login_clear(),
+        KeyCode::Char(c)
+            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            app.login_input(c.encode_utf8(&mut [0; 4]));
+        }
+        _ => {}
+    }
+}
+
 fn handle_normal(key: KeyCode, app: &mut App) {
     if app.show_help {
         if matches!(key, KeyCode::Esc | KeyCode::Char('?')) {
@@ -175,12 +205,19 @@ fn handle_normal(key: KeyCode, app: &mut App) {
             app.input_mode = InputMode::Search;
             app.search_clear();
         }
-        KeyCode::Esc if app.device_code.is_some() => {
+        KeyCode::Esc if app.login.is_some() => {
             app.cancel_login();
         }
-        KeyCode::Char('l') | KeyCode::Char('L')
-            if !app.authenticated && !app.session_checking && app.device_code.is_none() =>
+        // Also while logged in, to switch to a session that gets lossless audio.
+        KeyCode::Char('L') if !app.session_checking && app.login.is_none() => {
+            app.start_browser_login_bg();
+        }
+        KeyCode::Char('l')
+            if !app.authenticated && !app.session_checking && app.login.is_none() =>
         {
+            app.start_browser_login_bg();
+        }
+        KeyCode::Char('D') if !app.session_checking && app.login.is_none() => {
             app.start_login_bg();
         }
         KeyCode::Char('i') if app.authenticated => {

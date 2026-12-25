@@ -1,4 +1,4 @@
-use crate::app::{App, CollectionView, InputMode, RepeatMode, Tab};
+use crate::app::{App, CollectionView, InputMode, LoginPrompt, RepeatMode, Tab};
 use crate::player::PlayerState;
 use crate::tidal::{Quality, Track};
 use ratatui::{
@@ -65,8 +65,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Library => draw_library_tab(f, app, list),
     }
     draw_footer(f, app, &tab, footer, compact_track);
-    if app.device_code.is_some() {
-        draw_login_overlay(f, app, area);
+    if let Some(login) = &app.login {
+        draw_login_overlay(f, app, login, area);
     } else if app.show_help {
         draw_help_overlay(f, app, area);
     }
@@ -220,7 +220,7 @@ fn draw_playing(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(lines),
         details.inner(Margin::new(0, padding)),
     );
-    if !art.is_empty() && !app.show_help && app.device_code.is_none() {
+    if !art.is_empty() && !app.show_help && app.login.is_none() {
         draw_cover(f, app, art);
     }
 }
@@ -561,49 +561,77 @@ fn draw_hints(f: &mut Frame, app: &App, tab: &Tab, area: Rect) {
     f.render_widget(hints, area);
 }
 
-fn draw_login_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let popup = centered_rect(64, 12, area);
-    f.render_widget(Clear, popup);
-
-    let user_code = app.user_code.as_deref().unwrap_or("...");
-    let auth_url = app.auth_url.as_deref().unwrap_or("...");
+fn draw_login_overlay(f: &mut Frame, app: &App, login: &LoginPrompt, area: Rect) {
     let s = app.lang.strings();
-
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                s.login_title_text,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(s.login_open_url, Style::default().fg(MUTED))),
-            Line::from(Span::styled(
-                format!("     {auth_url}"),
-                Style::default().fg(ACCENT),
-            )),
+    let muted = |text: &'static str| Line::from(Span::styled(text, Style::default().fg(MUTED)));
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            s.login_title_text,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    match login {
+        LoginPrompt::Code { url, code, .. } => lines.extend([
+            muted(s.login_open_url),
+            Line::from(Span::styled(format!("     {url}"), Style::default().fg(ACCENT))),
             Line::from(""),
             Line::from(vec![
                 Span::styled(s.login_code_prefix, Style::default().fg(MUTED)),
                 Span::styled(
-                    user_code,
+                    code.as_str(),
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(""),
-            Line::from(Span::styled(s.login_waiting, Style::default().fg(MUTED))),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(
-                    s.login_overlay_title,
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ))
-                .style(Style::default().bg(PANEL)),
-        )
-        .wrap(Wrap { trim: false }),
+            muted(s.login_waiting),
+        ]),
+        LoginPrompt::Browser { login, input, invalid, checking } => {
+            // The end of the address is what shows that the paste worked.
+            let skip = input.chars().count().saturating_sub(54);
+            let tail: String = input.chars().skip(skip).collect();
+            lines.extend([
+                muted(s.login_browser_open),
+                muted(s.login_browser_oops),
+                muted(s.login_browser_paste),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("   › ", Style::default().fg(ACCENT)),
+                    Span::styled(tail, Style::default().fg(TEXT)),
+                    Span::styled("█", Style::default().fg(ACCENT)),
+                ]),
+                Line::from(""),
+                if *checking {
+                    muted(s.login_checking)
+                } else if *invalid {
+                    Line::from(Span::styled(s.login_bad_address, Style::default().fg(RED)))
+                } else {
+                    muted(s.login_browser_keys)
+                },
+                Line::from(""),
+                muted(s.login_browser_manual),
+                Line::from(Span::styled(login.url.as_str(), Style::default().fg(ACCENT))),
+            ]);
+        }
+    }
+
+    let height = if matches!(login, LoginPrompt::Browser { .. }) { 22 } else { 12 };
+    let popup = centered_rect(66, height, area);
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT))
+                    .title(Span::styled(
+                        s.login_overlay_title,
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ))
+                    .style(Style::default().bg(PANEL)),
+            )
+            .wrap(Wrap { trim: false }),
         popup,
     );
 }
@@ -624,7 +652,7 @@ fn help_row<'a>(k1: &'a str, d1: &'a str, k2: &'a str, d2: &'a str) -> Line<'a> 
 }
 
 fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let popup = centered_rect(62, 14, area);
+    let popup = centered_rect(62, 15, area);
     f.render_widget(Clear, popup);
     let s = app.lang.strings();
 
@@ -640,7 +668,8 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             help_row("+ / -", s.hint_volume, "c", s.hint_repeat),
             help_row("Tab", s.hint_view, "`", s.hint_lang),
             help_row("1/2/3", s.hint_quality, "L", "Login"),
-            help_row("?", s.hint_help, "q", s.hint_quit),
+            help_row("?", s.hint_help, "D", s.hint_code_login),
+            help_row("q", s.hint_quit, "", ""),
             Line::from(""),
         ])
         .block(

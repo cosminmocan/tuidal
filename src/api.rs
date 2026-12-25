@@ -19,19 +19,14 @@ pub const PORT: u16 = 7837;
 struct ApiState {
     tx:            UnboundedSender<AppEvent>,
     status:        Arc<RwLock<ApiStatus>>,
-    tidal_script:  String,
+    tidal:         TidalClient,
     tidal_quality: Arc<RwLock<Quality>>,
-    tidal_python:  String,
 }
 
 impl ApiState {
     fn tidal(&self) -> TidalClient {
         let quality = *self.tidal_quality.read().unwrap();
-        TidalClient::with_path_and_quality(
-            self.tidal_script.clone(),
-            quality,
-            self.tidal_python.clone(),
-        )
+        self.tidal.with_quality(quality)
     }
 }
 
@@ -94,12 +89,11 @@ fn build_router(state: ApiState) -> Router {
 pub async fn start_server(
     tx:            UnboundedSender<AppEvent>,
     status:        Arc<RwLock<ApiStatus>>,
-    tidal_script:  String,
+    tidal:         TidalClient,
     tidal_quality: Arc<RwLock<Quality>>,
-    tidal_python:  String,
 ) {
     log("start_server: task started");
-    let state = ApiState { tx, status, tidal_script, tidal_quality, tidal_python };
+    let state = ApiState { tx, status, tidal, tidal_quality };
     let router = build_router(state);
     log("start_server: router built");
 
@@ -242,9 +236,7 @@ async fn handle_library(
     State(s): State<ApiState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let client    = s.tidal();
-    let playlists = client.get_user_playlists().await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mixes     = client.get_user_mixes().await
+    let (playlists, mixes) = tokio::try_join!(client.get_user_playlists(), client.get_user_mixes())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "playlists": playlists, "mixes": mixes })))
 }
@@ -319,9 +311,8 @@ mod tests {
         let state = ApiState {
             tx,
             status: Arc::new(RwLock::new(ApiStatus::default())),
-            tidal_script: "tidal.py".to_string(),
+            tidal: TidalClient::new(),
             tidal_quality: Arc::new(RwLock::new(Quality::Lossless)),
-            tidal_python: "python3".to_string(),
         };
         (build_router(state), rx)
     }

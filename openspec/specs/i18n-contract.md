@@ -60,11 +60,11 @@ pub fn my_dynamic_string(self, count: usize) -> String {
 | Queue/Now Playing | 5 | `queue_title`, `now_playing_empty`, `loading_image` |
 | Table columns | 7 | `col_title`, `col_artist`, `col_album`, `col_duration`, `col_name`, `col_info`, `col_type` |
 | Player bar | 1 | `player_stopped` |
-| Hint bar | 17 | `hint_play`, `hint_pause`, `hint_prev`, `hint_shuffle`, `hint_repeat`, `hint_help`, etc. |
+| Hint bar | 18 | `hint_play`, `hint_pause`, `hint_prev`, `hint_shuffle`, `hint_repeat`, `hint_help`, etc. |
 | Help overlay | 1 | `help_title` |
 | Library | 6 | `library_title`, `library_hint`, `fav_albums_title`, etc. |
-| Login overlay | 5 | `login_title_text`, `login_open_url`, etc. |
-| Status messages | 15 | `status_no_results`, `status_auth_done`, `status_login_cancelled`, `status_ffplay_no_ipc`, `status_playback_error`, etc. |
+| Login overlay | 12 | `login_title_text`, `login_open_url`, etc. |
+| Status messages | 16 | `status_no_results`, `status_auth_done`, `status_login_cancelled`, `status_ffplay_no_ipc`, `status_playback_error`, etc. |
 | Dynamic methods | 16 | `results_count()`, `search_error()`, `quality_downgraded()`, `shuffle_status()`, `repeat_status()`, etc. |
 
 ## Access Pattern

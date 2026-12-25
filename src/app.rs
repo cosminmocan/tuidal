@@ -1,7 +1,8 @@
 use crate::media_controls::TuidalMediaControls;
 use crate::player::{EndReason, Player, PlayerBackend, PlayerState, TrackInfo};
 use crate::i18n::Lang;
-use crate::tidal::{Quality, TidalClient, Track, Artist, Album, StreamInfo, CoverInfo, Playlist, Mix, FavAlbum};
+use crate::session::{write_private, BrowserLogin, TidalError};
+use crate::tidal::{large_cover, Quality, TidalClient, Track, Artist, Album, StreamInfo, CoverInfo, Playlist, Mix, FavAlbum};
 use serde::Deserialize as DeserializeAttr;
 use tokio::sync::mpsc::UnboundedSender;
 use image::DynamicImage;
@@ -9,43 +10,37 @@ use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::picker::Picker;
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-#[derive(Debug, Clone, DeserializeAttr, Serialize)]
+/// What tuidal remembers between starts. Fields missing from the file keep their default.
+#[derive(Debug, Clone, PartialEq, DeserializeAttr, Serialize)]
+#[serde(default)]
 pub struct AppConfig {
-    pub lang: Lang,
+    pub lang:    Lang,
+    pub quality: Quality,
+    pub volume:  u8,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { lang: Lang::Es }
+        Self { lang: Lang::Es, quality: Quality::Lossless, volume: 85 }
     }
 }
 
 impl AppConfig {
     fn path() -> Option<PathBuf> {
+        // Tests must not read or change the user's own settings.
+        if cfg!(test) { return None; }
         dirs::config_dir().map(|d| d.join("tidal-tui").join("config.json"))
     }
-    pub fn load() -> Self {
-        if let Some(p) = Self::path()
-            && let Ok(content) = fs::read_to_string(&p)
-            && let Ok(cfg) = serde_json::from_str(&content)
-        {
-            return cfg;
-        }
-        Self::default()
+    fn load(path: Option<&Path>) -> Self {
+        path.and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
     }
-    pub fn save(&self) -> Result<(), std::io::Error> {
-        if let Some(p) = Self::path() {
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if let Ok(content) = serde_json::to_string_pretty(self) {
-                fs::write(p, content)?;
-            }
-        }
-        Ok(())
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        write_private(path, &serde_json::to_string_pretty(self)?)
     }
 }
 
@@ -53,6 +48,14 @@ impl AppConfig {
 pub enum InputMode {
     Normal,
     Search,
+}
+
+/// The login on screen, if any.
+pub enum LoginPrompt {
+    /// Browser login: the user pastes back the address they end up on.
+    Browser { login: BrowserLogin, input: String, invalid: bool, checking: bool },
+    /// Code login: a background task waits for the approval.
+    Code { url: String, code: String, task: tokio::task::AbortHandle },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,11 +76,12 @@ pub enum AppEvent {
     SearchDone(Result<Vec<Track>, String>),
     StreamReady { track: Track, info: StreamInfo, queue_index: usize, generation: u64 },
     StreamError(String),
-    AuthStarted { url: String, code: String, device_code: String, auth_task: Option<tokio::task::AbortHandle> },
+    BrowserLoginStarted(BrowserLogin),
+    LoginAddressInvalid,
+    AuthStarted { url: String, code: String, auth_task: tokio::task::AbortHandle },
     AuthDone,
     AuthError(String),
     SessionChecked(bool),
-    StatusMsg(String),
     CoverReady { info: CoverInfo, image: DynamicImage, generation: u64 },
     CoverError { generation: u64 },
     LibraryLoaded { playlists: Vec<Playlist>, mixes: Vec<Mix> },
@@ -169,10 +173,7 @@ pub struct App {
     pub api_dirty:        bool,
     pub shared_quality:   Arc<RwLock<Quality>>,
 
-    pub device_code: Option<String>,
-    pub user_code:   Option<String>,
-    pub auth_url:    Option<String>,
-    pub auth_task:   Option<tokio::task::AbortHandle>,
+    pub login:       Option<LoginPrompt>,
 
     pub event_tx: Option<UnboundedSender<AppEvent>>,
 
@@ -192,6 +193,8 @@ pub struct App {
     pub collection_view:     CollectionView,
 
     pub lang:    Lang,
+    saved_config: AppConfig,
+    config_path:  Option<PathBuf>,
     pub shuffle: bool,
     pub repeat:  RepeatMode,
     pub media_controls: Option<TuidalMediaControls>,
@@ -199,12 +202,13 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let config = AppConfig::load();
-        let tidal = TidalClient::new();
+        let config_path = AppConfig::path();
+        let config = AppConfig::load(config_path.as_deref());
+        let tidal = TidalClient::new().with_quality(config.quality);
         let shared_quality = Arc::new(RwLock::new(tidal.quality));
         Self {
             tidal,
-            player:           Player::new(),
+            player:           Player::new(config.volume),
             input_mode:       InputMode::Normal,
             active_tab:       Tab::Search,
             search_input:     String::new(),
@@ -222,10 +226,7 @@ impl App {
             show_help:        false,
             api_dirty:        true,
             shared_quality,
-            device_code:      None,
-            user_code:        None,
-            auth_url:         None,
-            auth_task:        None,
+            login:            None,
             event_tx:         None,
             cover_info:       None,
             cover_image:      None,
@@ -241,6 +242,8 @@ impl App {
             fav_album_selected: 0,
             collection_view:    CollectionView::Tracks,
             lang:               config.lang,
+            saved_config:       config,
+            config_path,
             shuffle:            false,
             repeat:             RepeatMode::All,
             media_controls:     None,
@@ -256,8 +259,19 @@ impl App {
     pub fn cycle_lang(&mut self) {
         self.lang = self.lang.cycle();
         self.status_msg = self.lang.lang_changed();
-        let config = AppConfig { lang: self.lang };
-        let _ = config.save();
+    }
+
+    /// Saves the settings if any of them changed, whether by key or through the HTTP API.
+    pub fn save_config_if_changed(&mut self) {
+        let config = AppConfig { lang: self.lang, quality: self.tidal.quality, volume: self.player.volume };
+        if config == self.saved_config { return; }
+        if let Some(path) = &self.config_path
+            && let Err(e) = config.save(path)
+        {
+            crate::log::log_debug("config", &format!("could not save the settings: {e}"));
+        }
+        // Also after a failure: the next change tries again, rather than every tick.
+        self.saved_config = config;
     }
 
     fn tx(&self) -> UnboundedSender<AppEvent> {
@@ -328,20 +342,32 @@ impl App {
                 self.player.play(&info.url, ti, generation, self.tx());
                 self.loading      = false;
                 self.auto_advance = true;
-                self.load_cover_bg(track.id, info.cover_url.clone(), generation);
+                self.load_cover_bg(track.id, track.album.cover_url.as_deref().and_then(large_cover), generation);
             }
             AppEvent::StreamError(e) => {
                 self.status_msg = self.lang.stream_error(&e);
                 self.loading    = false;
             }
-            AppEvent::AuthStarted { url, code, device_code, auth_task } => {
-                if let Some(prev) = self.auth_task.take() {
-                    prev.abort();
+            AppEvent::BrowserLoginStarted(login) => {
+                self.close_login();
+                self.status_msg = match open::that(&login.url) {
+                    Ok(())  => self.lang.strings().status_browser_login.to_string(),
+                    Err(e) => self.lang.browser_failed(&e.to_string(), &login.url),
+                };
+                self.login = Some(LoginPrompt::Browser {
+                    login, input: String::new(), invalid: false, checking: false,
+                });
+                self.loading = false;
+            }
+            AppEvent::LoginAddressInvalid => {
+                if let Some(LoginPrompt::Browser { input, invalid, checking, .. }) = &mut self.login {
+                    input.clear();
+                    *invalid  = true;
+                    *checking = false;
                 }
-                self.device_code = Some(device_code);
-                self.user_code   = Some(code.clone());
-                self.auth_url    = Some(url.clone());
-                self.auth_task   = auth_task;
+            }
+            AppEvent::AuthStarted { url, code, auth_task } => {
+                self.close_login();
                 let url_to_open = if url.starts_with("http://") || url.starts_with("https://") {
                     url.clone()
                 } else {
@@ -352,19 +378,17 @@ impl App {
                 } else {
                     self.status_msg = self.lang.browser_opened(&code);
                 }
-                self.loading     = false;
+                self.login   = Some(LoginPrompt::Code { url, code, task: auth_task });
+                self.loading = false;
             }
             AppEvent::AuthDone => {
+                self.close_login();
                 self.authenticated = true;
-                self.device_code   = None;
-                self.user_code     = None;
-                self.auth_url      = None;
-                self.auth_task     = None;
                 self.status_msg    = self.lang.strings().status_auth_done.to_string();
                 self.loading       = false;
             }
             AppEvent::AuthError(e) => {
-                self.auth_task  = None;
+                self.close_login();
                 self.status_msg = self.lang.auth_error(&e);
                 self.loading    = false;
             }
@@ -378,9 +402,6 @@ impl App {
                     self.authenticated = false;
                     self.status_msg = self.lang.strings().status_press_l.to_string();
                 }
-            }
-            AppEvent::StatusMsg(msg) => {
-                self.status_msg = msg;
             }
             AppEvent::CoverReady { info, image, generation } => {
                 if generation != self.stream_generation {
@@ -544,11 +565,8 @@ impl App {
                         self.loading = true;
                         self.status_msg = self.lang.strings().status_loading_radio.to_string();
                         let tx = self.tx();
-                        let script = self.tidal.script_path.clone();
-                        let quality = self.tidal.quality;
-                        let python_path = self.tidal.python_path.clone();
+                        let client = self.tidal.clone();
                         tokio::spawn(async move {
-                            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
                             match client.get_track_radio(tid).await {
                                 Ok(tracks) => { let _ = tx.send(AppEvent::RadioTracksLoaded(tracks)); }
                                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -574,11 +592,8 @@ impl App {
         self.status_msg = self.lang.searching(&self.search_input.clone());
         let tx      = self.tx();
         let query   = self.search_input.clone();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             let result = client.search(&query, 20).await.map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::SearchDone(result));
         });
@@ -672,11 +687,8 @@ tokio::spawn(async move {
         self.cover_proto = None;
         self.player.stop();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_stream_info(track.id).await {
                 Ok(info) => { let _ = tx.send(AppEvent::StreamReady { track, info, queue_index, generation }); }
                 Err(e)   => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -686,14 +698,11 @@ tokio::spawn(async move {
 
     fn load_cover_bg(&mut self, track_id: u64, cover_url_hint: Option<String>, generation: u64) {
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
         tokio::spawn(async move {
             let cover_info = match cover_url_hint {
-                Some(url) if !url.is_empty() => CoverInfo { url },
+                Some(url) => CoverInfo { url },
                 _ => {
-                    let client = TidalClient::with_path_and_quality(script, quality, python_path);
                     match client.get_cover(track_id).await {
                         Ok(c)  => c,
                         Err(_) => {
@@ -736,32 +745,71 @@ tokio::spawn(async move {
         self.loading = true;
         self.status_msg = self.lang.strings().status_session_loading.to_string();
         let tx = self.tx();
-        let script = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
         tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path);
-            let ok = client.load_session().await.is_ok();
+            let ok = client.session.check().await.is_ok();
             let _ = tx.send(AppEvent::SessionChecked(ok));
         });
     }
 
     pub fn cancel_login(&mut self) {
-        if let Some(handle) = self.auth_task.take() {
-            handle.abort();
-        }
-        self.device_code = None;
-        self.user_code = None;
-        self.auth_url = None;
+        self.close_login();
         self.loading = false;
         self.status_msg = self.lang.strings().status_login_cancelled.to_string();
+    }
 
-        let script = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+    fn close_login(&mut self) {
+        if let Some(LoginPrompt::Code { task, .. }) = self.login.take() {
+            task.abort();
+        }
+    }
+
+    pub fn start_browser_login_bg(&mut self) {
+        self.loading    = true;
+        self.status_msg = self.lang.strings().status_starting_login.to_string();
+        let tx     = self.tx();
+        let client = self.tidal.clone();
         tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path);
-            let _ = client.cancel_device_auth().await;
+            let _ = tx.send(match client.session.start_browser_login().await {
+                Ok(login) => AppEvent::BrowserLoginStarted(login),
+                Err(e)    => AppEvent::AuthError(e.to_string()),
+            });
+        });
+    }
+
+    /// Adds typed or pasted text to the login address.
+    pub fn login_input(&mut self, text: &str) {
+        if let Some(LoginPrompt::Browser { input, invalid, checking: false, .. }) = &mut self.login {
+            input.extend(text.chars().filter(|c| !c.is_whitespace() && !c.is_control()));
+            *invalid = false;
+        }
+    }
+
+    pub fn login_backspace(&mut self) {
+        if let Some(LoginPrompt::Browser { input, checking: false, .. }) = &mut self.login {
+            input.pop();
+        }
+    }
+
+    pub fn login_clear(&mut self) {
+        if let Some(LoginPrompt::Browser { input, checking: false, .. }) = &mut self.login {
+            input.clear();
+        }
+    }
+
+    pub fn submit_login_bg(&mut self) {
+        let tx     = self.tx();
+        let client = self.tidal.clone();
+        let Some(LoginPrompt::Browser { login, input, checking, .. }) = &mut self.login else { return };
+        if *checking || input.is_empty() { return; }
+        *checking = true;
+        let (login, pasted) = (login.clone(), input.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(match client.session.finish_browser_login(&login, &pasted).await {
+                Ok(())                           => AppEvent::AuthDone,
+                Err(TidalError::BadLoginAddress) => AppEvent::LoginAddressInvalid,
+                Err(e)                           => AppEvent::AuthError(e.to_string()),
+            });
         });
     }
 
@@ -769,37 +817,22 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_starting_login.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
         tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path);
-            match client.start_device_auth().await {
-                Ok((device_code, user_code, url, auth_task)) => {
-                    let _ = tx.send(AppEvent::AuthStarted {
-                        url,
-                        code: user_code,
-                        device_code,
-                        auth_task: Some(auth_task),
-                    });
+            match client.session.start_login().await {
+                Ok(login) => {
+                    let (url, code) = (login.url.clone(), login.user_code.clone());
+                    let task_tx = tx.clone();
+                    let auth_task = tokio::spawn(async move {
+                        let _ = task_tx.send(match client.session.finish_login(&login).await {
+                            Ok(())  => AppEvent::AuthDone,
+                            Err(e) => AppEvent::AuthError(e.to_string()),
+                        });
+                    })
+                    .abort_handle();
+                    let _ = tx.send(AppEvent::AuthStarted { url, code, auth_task });
                 }
                 Err(e) => { let _ = tx.send(AppEvent::AuthError(e.to_string())); }
-            }
-        });
-    }
-
-    pub fn poll_auth_bg(&mut self) {
-        let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let code    = self.device_code.clone().unwrap_or_default();
-        let python_path = self.tidal.python_path.clone();
-tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
-            match client.poll_device_token(&code).await {
-                Ok(true)  => { let _ = tx.send(AppEvent::AuthDone); }
-                Ok(false) => {}
-                Err(e)    => { let _ = tx.send(AppEvent::StatusMsg(format!("Error poll: {e}"))); }
             }
         });
     }
@@ -809,14 +842,15 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_lib.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client    = TidalClient::with_path_and_quality(script, quality, python_path.clone());
-            let playlists = client.get_user_playlists().await.unwrap_or_default();
-            let mixes     = client.get_user_mixes().await.unwrap_or_default();
-            let _ = tx.send(AppEvent::LibraryLoaded { playlists, mixes });
+            let _ = tx.send(match tokio::join!(client.get_user_playlists(), client.get_user_mixes()) {
+                (Err(e), Err(_)) => AppEvent::StreamError(e.to_string()),
+                (playlists, mixes) => AppEvent::LibraryLoaded {
+                    playlists: playlists.unwrap_or_default(),
+                    mixes:     mixes.unwrap_or_default(),
+                },
+            });
         });
     }
 
@@ -824,11 +858,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_playlist.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_playlist_tracks(&uuid).await {
                 Ok(tracks) => { let _ = tx.send(AppEvent::PlaylistTracksLoaded(tracks)); }
                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -840,11 +871,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_mix.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_mix_tracks(&mix_id).await {
                 Ok(tracks) => { let _ = tx.send(AppEvent::PlaylistTracksLoaded(tracks)); }
                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -856,11 +884,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_new_releases.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_new_releases().await {
                 Ok(tracks) => { let _ = tx.send(AppEvent::RadioTracksLoaded(tracks)); }
                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -1040,11 +1065,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_fav_tracks.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_favorite_tracks().await {
                 Ok(t)  => { let _ = tx.send(AppEvent::FavTracksLoaded(t)); }
                 Err(e) => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -1057,11 +1079,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.strings().status_loading_fav_albums.to_string();
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_favorite_albums().await {
                 Ok(a)  => { let _ = tx.send(AppEvent::FavAlbumsLoaded(a)); }
                 Err(e) => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -1112,11 +1131,8 @@ tokio::spawn(async move {
         self.loading    = true;
         self.status_msg = self.lang.loading_album(&album_title.clone());
         let tx      = self.tx();
-        let script  = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
 tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_album_tracks(album_id).await {
                 Ok(tracks) => { let _ = tx.send(AppEvent::PlaylistTracksLoaded(tracks)); }
                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -1142,12 +1158,9 @@ tokio::spawn(async move {
         self.loading = true;
         self.status_msg = self.lang.strings().status_loading_radio.to_string();
         let tx = self.tx();
-        let script = self.tidal.script_path.clone();
-        let quality = self.tidal.quality;
-        let python_path = self.tidal.python_path.clone();
+        let client = self.tidal.clone();
         
         tokio::spawn(async move {
-            let client = TidalClient::with_path_and_quality(script, quality, python_path.clone());
             match client.get_track_radio(tid).await {
                 Ok(tracks) => { let _ = tx.send(AppEvent::RadioTracksLoaded(tracks)); }
                 Err(e)     => { let _ = tx.send(AppEvent::StreamError(e.to_string())); }
@@ -1246,6 +1259,29 @@ mod tests {
         assert!(!app.auto_advance);
     }
 
+    #[tokio::test]
+    async fn pasting_a_wrong_address_keeps_the_browser_login_open() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session, _mock, _dir) = crate::session::tests::mock_session(None).await;
+        let mut app = App::new();
+        app.event_tx = Some(tx);
+        app.authenticated = true;
+        app.login = Some(LoginPrompt::Browser {
+            login: session.start_browser_login().await.unwrap(),
+            input: String::new(), invalid: false, checking: false,
+        });
+        app.login_input("https://tidal.com/ android\n/login\r\n");
+        app.submit_login_bg();
+        app.login_input("ignored while checking");
+        app.handle_event(rx.recv().await.unwrap());
+        let Some(LoginPrompt::Browser { input, invalid, checking, .. }) = &app.login else {
+            panic!("the login closed");
+        };
+        assert!(input.is_empty() && *invalid && !*checking);
+        app.handle_event(AppEvent::AuthDone);
+        assert!(app.login.is_none() && app.authenticated);
+    }
+
     #[test]
     fn search_cursor_editing_handles_multibyte_and_word_delete() {
         let mut app = App::new();
@@ -1337,5 +1373,29 @@ mod tests {
             Some("https://current.example/cover.jpg")
         );
         assert!(app.cover_image.is_some());
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("tuidal-config-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut app = App::new();
+        app.config_path = Some(path.clone());
+        app.save_config_if_changed();
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+
+        app.set_quality(Quality::HiResLossless);
+        app.handle_event(AppEvent::ApiCmd(ApiCommand::VolumeSet(100)));
+        app.save_config_if_changed();
+        let loaded = AppConfig::load(Some(&path));
+        assert_eq!((loaded.quality, loaded.volume), (Quality::HiResLossless, 100));
+
+        // The file written by older versions only had the language.
+        fs::write(&path, r#"{"lang": "En"}"#).unwrap();
+        let old = AppConfig::load(Some(&path));
+        assert_eq!(old, AppConfig { lang: Lang::En, ..AppConfig::default() });
+        fs::write(&path, "{ broken").unwrap();
+        assert_eq!(AppConfig::load(Some(&path)), AppConfig::default());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

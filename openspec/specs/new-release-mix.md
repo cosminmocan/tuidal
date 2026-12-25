@@ -12,7 +12,7 @@ The system SHALL allow the user to load the "New Releases" mix by pressing `n` w
 - **THEN** the system SHALL display a localized "log in first" status message and take no further action
 
 #### Scenario: No new releases mix found
-- **WHEN** the Python bridge cannot find a mix matching "New Releases" in the user's mixes
+- **WHEN** none of the user's mixes has the type `NEW_RELEASE_MIX`
 - **THEN** the system SHALL fall back to the first available mix, or return an empty track list if no mixes exist
 
 ### Requirement: New releases accessible via HTTP API
@@ -23,19 +23,8 @@ The system SHALL expose a `GET /library/new-releases` endpoint that returns the 
 - **THEN** the system SHALL return a JSON array of `Track` objects from the new releases mix with a 200 status code
 
 #### Scenario: API error
-- **WHEN** the Python bridge fails to fetch new releases
+- **WHEN** fetching new releases from Tidal fails
 - **THEN** the system SHALL return a 500 status code
-
-### Requirement: Python bridge supports new_releases command
-The system SHALL support a `new_releases` command in the Python bridge that fetches the user's "New Releases" mix tracks and outputs them as a JSON array on stdout.
-
-#### Scenario: Successful fetch
-- **WHEN** `python3 tidal.py new_releases` is invoked with a valid session
-- **THEN** the system SHALL output a JSON array of Track objects from the "New Releases" mix
-
-#### Scenario: Not authenticated
-- **WHEN** `python3 tidal.py new_releases` is invoked without a valid session
-- **THEN** the system SHALL output `{"error": "No autenticado"}` to stdout
 
 ### Requirement: Localized UI strings for new releases
 The system SHALL provide localized strings for the new releases feature in all 4 supported languages (ES, EN, DE, RO).

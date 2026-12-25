@@ -76,7 +76,7 @@ fn make_socket_path(generation: u64) -> PathBuf {
 }
 
 impl Player {
-    pub fn new() -> Self {
+    pub fn new(volume: u8) -> Self {
         Self {
             kill_tx:     None,
             ipc_task:    None,
@@ -84,7 +84,7 @@ impl Player {
             backend:     PlayerBackend::None,
             state:       PlayerState::Stopped,
             current:     None,
-            volume:      85,
+            volume:      volume.min(100),
             elapsed:     Duration::ZERO,
             last_tick:   None,
         }
